@@ -134,6 +134,8 @@ const APPS_POLL: Duration = Duration::from_millis(2500);
 const APPS_POLL_GAMING: Duration = Duration::from_secs(5);
 /// Idle desktop delay before trimming unused pages and extra cached icons.
 const IDLE_TRIM: Duration = Duration::from_secs(60);
+/// Faster trim delay after closing heavy auxiliary windows (Settings, Picker, Wizard, Switcher).
+const CLOSE_TRIM: Duration = Duration::from_secs(10);
 /// Shared flag so background polling threads back off immediately during fullscreen gameplay.
 static GAMING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Give a live capture a moment to publish its first frame before showing the dock.
@@ -1749,6 +1751,11 @@ impl App {
         if on {
             self.toasts.dismiss_all();
             self.reset_toasts.dismiss_all();
+            lucent_core::win32::genie_funnel::clear_cache();
+            lucent_core::win32::file_search::clear_cache();
+            while self.icon_cache.len() > 24 {
+                self.icon_cache.pop_lru();
+            }
         } else {
             let _ = self.wake.send(());
             self.idle_trim_due = Some(Instant::now() + IDLE_TRIM);
@@ -5505,7 +5512,7 @@ impl ApplicationHandler<UserEvent> for App {
         let windows = [self.settings_panel.is_some(), self.picker.is_some(), self.wizard.is_some(), self.switcher.as_ref().is_some_and(|s| s.is_open())].into_iter().filter(|&w| w).count();
         if windows != self.windows_open {
             if windows < self.windows_open {
-                self.idle_trim_due = Some(now + IDLE_TRIM);
+                self.idle_trim_due = Some(now + CLOSE_TRIM);
             }
             sfx::play(if windows > self.windows_open { Sfx::Open } else { Sfx::Close });
             self.windows_open = windows;
@@ -5516,8 +5523,13 @@ impl ApplicationHandler<UserEvent> for App {
             && !self.bars.iter().any(|b| b.shared.menu_open.load(Ordering::Relaxed))
         {
             self.idle_trim_due = None;
-            while self.icon_cache.len() > lucent_render::ICON_LAYERS as usize {
+            while self.icon_cache.len() > 32 {
                 self.icon_cache.pop_lru();
+            }
+            lucent_core::win32::genie_funnel::clear_cache();
+            lucent_core::win32::file_search::clear_cache();
+            for bar in &mut self.bars {
+                bar.renderer.trim_caches();
             }
             lucent_core::win32::working_set::trim_own_working_set();
         }
@@ -5851,7 +5863,7 @@ fn main() {
         flashing_apps: HashSet::new(),
         attention,
         // 87 KB each; one that left is read again from the disk cache.
-        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(96).unwrap()),
+        icon_cache: lru::LruCache::new(std::num::NonZeroUsize::new(48).unwrap()),
         picture_cache: lru::LruCache::new(std::num::NonZeroUsize::new(lucent_render::PICTURE_LAYERS as usize).unwrap()),
         anims: HashMap::new(),
         pictures,

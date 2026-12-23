@@ -718,6 +718,13 @@ impl GlassRenderer {
         }
     }
 
+    /// Gently release CPU-side text layouts and rasterized glyph caches without touching
+    /// the visible dock's blur chain or UI textures.
+    pub fn trim_caches(&mut self) {
+        self.text.release_layouts();
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+
     /// Fill icon layer `layer` (see `ui::UiPipeline::set_icon`).
     pub fn set_icon(&mut self, layer: u32, mips: &[Vec<u8>]) {
         self.ui.set_icon(&self.device, &self.queue, layer, mips);

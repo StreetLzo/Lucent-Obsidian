@@ -2,7 +2,7 @@
 
 > **Fork:** `StreetLzo/Lucent-Obsidian` (base: `v3.0.27` / `7682985`)  
 > **Objetivo:** Reduzir custo de GPU (shaders DX12/WGSL), CPU em segundo plano, *context switches* do kernel e RAM ociosa **sem alterar a qualidade gráfica** (vidro líquido, refração, sombras, blur gaussiano, animações e 60–74+ Hz).  
-> **Hardware real medido:** AMD Ryzen 5 5500 (6C/12T) · 16 GB RAM · **NVIDIA GeForce RTX 3050 (4 GB VRAM)** · `1600×900 @ 74 Hz` · Windows 11 Pro Build `26300`.  
+> **Hardware real medido:** AMD Ryzen 5 5500 (6C/12T) · 16 GB RAM · **NVIDIA GeForce RTX 3050 (6 GB VRAM)** · `1600×900 @ 74 Hz` · Windows 11 Pro Build `26300`.  
 > **Ambiente limpo de CI:** GitHub Actions `windows-latest` (`Windows NT 10.0.26100.0`, 4 vCPUs, `1024×768`, `Microsoft Basic Render Driver` / WARP DX12).
 
 ---
@@ -33,7 +33,7 @@ O teste unitário `gaussian_pairs_normalize_and_cut_taps` em `crates/lucent-rend
 
 ---
 
-## 2. Benchmarks Reais — Hardware Real (NVIDIA GeForce RTX 3050, 4 GB)
+## 2. Benchmarks Reais — Hardware Real (NVIDIA GeForce RTX 3050, 6 GB)
 
 Executado localmente com `bench_perf.exe --json rtx3050-dx12-bench.json` (compilador FXC, `warmup = 20`, `iters = 250`, A/B intercalado para cancelar drift térmico/boost):
 
