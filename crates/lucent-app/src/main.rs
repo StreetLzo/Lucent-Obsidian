@@ -30,6 +30,7 @@ pub static RTSSHooksCompatibility: u32 = 0;
 
 mod ambiance;
 mod automations;
+mod autostart;
 mod diag;
 mod dock;
 mod floating;
@@ -389,6 +390,12 @@ fn key_down(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
 }
 
+/// The main mouse button is down. Windows answers for the physical one, the right when the user swapped them.
+fn left_held() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    key_down(if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { VK_RBUTTON.0 } else { VK_LBUTTON.0 })
+}
+
 /// Down now, or pressed and already let go since the last look: a touchpad tap is shorter than the poll.
 fn key_pressed(vk: u16) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8001 != 0 }
@@ -444,7 +451,7 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             // pointer working just above it. All of it before the first layout, and while something is dragged off the bar.
             let is_near = in_window && p.is_some_and(|p| {
                 let shape = shared.shape.lock();
-                shape.pill[2] <= 0.0 || shape.near(p, NEAR_PX) || (was_near && key_down(VK_LBUTTON.0))
+                shape.pill[2] <= 0.0 || shape.near(p, NEAR_PX) || (was_near && left_held())
             });
             if let Some(p) = p {
                 if p != last && (is_near || was_near) {
@@ -1424,6 +1431,7 @@ struct App {
     settings_save: Option<Instant>,
     /// Next look at the day / night theme and Windows' accent (`follow_look_now`).
     look_due: Option<Instant>,
+    login_sync: Option<autostart::Startup>,
     /// True while Settings › Widgets is live-previewing the real Hidden Icons flyout on the dock.
     tray_preview: bool,
     /// The Setup Wizard while it is open.
@@ -2744,6 +2752,9 @@ impl App {
                 }
             }
             watch::Event::Tick => {
+                if self.login_sync.as_ref().is_some_and(|sync| sync.is_finished()) {
+                    self.finish_login_sync(event_loop);
+                }
                 // A lost GPU device draws nothing again: a new copy of Lucent takes over (it closes this one, taskbar first).
                 if lucent_render::device_lost() {
                     self.restart("restarting with a new GPU device");
@@ -3184,13 +3195,25 @@ impl App {
         })
     }
 
-    /// A widget dragged off the bar: it floats now and its window rides the still-held button (Windows' move loop).
+    /// A widget dragged off the bar: it floats now and is carried by the cursor, held by its near corner so it opens
+    /// away from the bar and stays on screen.
     fn tear_off(&mut self, event_loop: &ActiveEventLoop, i: usize, cmd: Command) {
         let count = self.pinned.len();
         self.command(i, Some(cmd), event_loop);
+        // No Windows move loop for a card born out of the bar: the press belongs to the bar, and the loop on the new
+        // window never sees the mouse — the card sat where it was born and appeared under the cursor only at release.
+        // The card is carried by hand instead (`about_to_wait`), which also keeps it where the cursor holds it.
         if self.pinned.len() > count {
-            if let Some(p) = self.pinned.last() {
-                overlay::drag_keeping_clip(&p.panel.window);
+            let cursor = overlay::cursor();
+            let top = self.bars.get(i).map(|b| b.dock.top());
+            if let (Some(p), Some((cx, cy))) = (self.pinned.last_mut(), cursor) {
+                let s = p.panel.scale as f32;
+                let (w, h) = (p.panel.card.0 * p.panel.sx() as f32, p.panel.card.1 * s);
+                let inset = (20.0 * s).round() as i32;
+                let gx = inset.min((w as i32 - inset).max(1));
+                let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
+                p.carry = Some((gx, gy));
+                p.panel.shift((cx - gx, cy - gy));
             }
         }
         if let Some(bar) = self.bars.get_mut(i) {
@@ -3733,8 +3756,31 @@ impl App {
         }
     }
 
-    /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
-    /// already): every dock, panel and service follows at once, nothing restarts.
+    fn login_error(&mut self, event_loop: &ActiveEventLoop, err: &str) {
+        lucent_core::win32::exit_log(&format!("lucent-obsidian: login settings: {err}"));
+        self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchError"), None));
+    }
+
+    fn finish_login_sync(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(sync) = self.login_sync.take() else { return };
+        match sync.join().unwrap_or_else(|_| Err("login worker stopped".into())) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.settings.launch_method = lucent_core::storage::settings::LaunchMethod::Registry;
+                for bar in &mut self.bars {
+                    bar.dock.settings.launch_method = self.settings.launch_method;
+                }
+                self.host.set_settings(self.settings.clone());
+                self.save_settings();
+                if let Some(p) = &self.settings_panel {
+                    p.panel.window.request_redraw();
+                }
+                self.toast(event_loop, toast::Toast::new("login", "warning", i18n::ui(self.lang, "settings.launchFallback"), None));
+            }
+            Err(e) => self.login_error(event_loop, &e),
+        }
+    }
+
     /// `new` with the theme of this part of the day and Windows' accent, when those follow (a `--theme` override wins).
     fn synced_look(&self, mut new: Settings) -> Settings {
         let night = if self.options.theme.is_some() { None } else { lucent_core::appearance::night_now(&new) };
@@ -3758,7 +3804,19 @@ impl App {
         }
     }
 
-    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, new: Settings, save: bool) {
+    /// New settings from Settings (`save`: written shortly, a slider drag is one write) or from a widget (saved
+    /// already): every dock, panel and service follows at once, nothing restarts.
+    fn apply_settings(&mut self, event_loop: &ActiveEventLoop, mut new: Settings, mut save: bool) {
+        if autostart::selected(&new) != autostart::selected(&self.settings) {
+            // Serialize user changes with the initial path refresh, including a possible fallback.
+            self.finish_login_sync(event_loop);
+            if let Err(e) = autostart::apply(autostart::selected(&self.settings), autostart::selected(&new)) {
+                new.launch_at_login = self.settings.launch_at_login;
+                new.launch_method = self.settings.launch_method;
+                self.login_error(event_loop, &e);
+                save = true; // A profile switch may already have written the requested value.
+            }
+        }
         if save {
             self.remember();
         }
@@ -3778,9 +3836,6 @@ impl App {
             if let Some(hook) = &self.attention {
                 hook.set_enabled(new.app_attention_flash);
             }
-        }
-        if new.launch_at_login != old.launch_at_login {
-            set_autostart(new.launch_at_login);
         }
         if new.music_ambiance != old.music_ambiance {
             self.sync_ambient();
@@ -4401,9 +4456,6 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Re-points the Run value at this exe on every start (a moved build keeps launching).
-        static AUTOSTART: std::sync::Once = std::sync::Once::new();
-        AUTOSTART.call_once(|| set_autostart(self.settings.launch_at_login));
         static UPDATES: std::sync::Once = std::sync::Once::new();
         UPDATES.call_once(|| {
             self.rt.spawn(update::watch(self.host.clone()));
@@ -5259,8 +5311,26 @@ impl ApplicationHandler<UserEvent> for App {
                 p.panel.redraw();
             }
         }
+        // A card carried by hand follows the cursor here, frame by frame (`Panel::shift` only moves the window), and is
+        // let go where the button comes up: `save_at` then hands it to the docking check below.
+        if self.pinned.iter().any(|p| p.carry.is_some()) {
+            if let Some((cx, cy)) = overlay::cursor() {
+                let held = left_held();
+                for p in &mut self.pinned {
+                    if let Some((gx, gy)) = p.carry {
+                        p.panel.shift((cx - gx, cy - gy));
+                    }
+                    if !held && p.carry.take().is_some() {
+                        p.save_at = Some(now);
+                    }
+                }
+                if held {
+                    self.update_lures();
+                }
+            }
+        }
         // Still dragging (Windows move loop): look again shortly, dock it the moment the button is let go.
-        if key_down(VK_LBUTTON.0) && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
+        if left_held() && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
             for p in self.pinned.iter_mut().filter(|p| p.save_at.is_some()) {
                 p.save_at = Some(now + Duration::from_millis(40));
             }
@@ -5280,7 +5350,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.save_pinned();
         }
         // The notch was carried away or closed: the setting goes off with it.
-        if self.settings.dynamic_notch && self.pinned_pending.is_empty() && !self.bars.is_empty() && !key_down(VK_LBUTTON.0) && !self.pinned.iter().any(|p| p.notch) {
+        if self.settings.dynamic_notch && self.pinned_pending.is_empty() && !self.bars.is_empty() && !left_held() && !self.pinned.iter().any(|p| p.notch) {
             let mut s = self.settings.clone();
             s.dynamic_notch = false;
             self.apply_settings(event_loop, s, true);
@@ -5347,7 +5417,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         // Still carried (Windows move loop): dock it the moment the button is let go.
-        if key_down(VK_LBUTTON.0) {
+        if left_held() {
             if let Some(is) = self.island.as_mut().filter(|is| is.save_at.is_some_and(|t| now >= t)) {
                 is.save_at = Some(now + Duration::from_millis(40));
             }
@@ -5447,6 +5517,14 @@ impl ApplicationHandler<UserEvent> for App {
         let save = self.island.as_ref().and_then(|is| is.save_at);
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.idle_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
+        // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
+        // else is due.
+        let next = if self.pinned.iter().any(|p| p.carry.is_some()) {
+            let tick = now + Duration::from_millis(8);
+            Some(next.map_or(tick, |n| n.min(tick)))
+        } else {
+            next
+        };
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -5587,35 +5665,13 @@ fn kill_windows(hwnds: &[i64]) -> Result<(), String> {
     Ok(())
 }
 
-/// « Lancer au démarrage de la session »: HKCU Run value, set to this exe or removed.
-fn set_autostart(on: bool) {
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, REG_SZ, RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegSetValueExW};
-    use windows::core::w;
-    let mut key = HKEY::default();
-    unsafe {
-        // Opens it, or makes it: an account where no program ever asked to start has no Run key.
-        if RegCreateKeyW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), &mut key).is_err() {
-            return;
-        }
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let v: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
-                let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-                let _ = RegSetValueExW(key, w!("LucentObsidian"), None, REG_SZ, Some(bytes));
-            }
-        } else {
-            let _ = RegDeleteValueW(key, w!("LucentObsidian"));
-        }
-        // The app's former name: never two entries starting two copies.
-        let _ = RegDeleteValueW(key, w!("LucentOptimized"));
-        let _ = RegCloseKey(key);
-    }
-}
-
 fn main() {
     // The key helper copy (`--lucent-winkey …`) only hooks the keyboard for the dock. First of all: it may run as
     // administrator, where nothing below may touch the user's files.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--remove-login-task") {
+        std::process::exit(i32::from(autostart::remove_task().is_err()));
+    }
     if args.first().is_some_and(|a| a == win_key::WINKEY_FLAG) {
         return win_key::run_helper(&args[1..]);
     }
@@ -5672,7 +5728,16 @@ fn main() {
         }
     };
     apps_enum::load_pins(&db);
-    let mut settings = Settings::load(&db);
+    let (mut settings, login_sync) = match autostart::load(&db) {
+        Ok((settings, fresh)) => {
+            let sync = autostart::start(&settings, fresh);
+            (settings, Some(sync))
+        }
+        Err(e) => {
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: keeping login entries, settings unavailable: {e}"));
+            (Settings { launch_at_login: false, ..Settings::default() }, None)
+        }
+    };
     lucent_core::win32::desktop_icons::set_double_click_enabled(settings.desktop_double_click_icons);
     if let Some(theme) = &options.theme {
         settings.theme = theme.clone();
@@ -5821,6 +5886,7 @@ fn main() {
         windows_open: 0,
         settings_save: None,
         look_due: Some(Instant::now() + Duration::from_secs(2)),
+        login_sync,
         tray_preview: false,
         wizard: None,
         automations,

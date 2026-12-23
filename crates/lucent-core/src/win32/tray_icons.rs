@@ -57,9 +57,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Shell::{ExtractIconExW, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromRect};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, FindWindowW, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW, ShowWindow, WM_APP, WM_CLOSE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW,
+    SetWindowPos, ShowWindow,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_APP, WM_CLOSE,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_USER, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, GUID, PCWSTR, PWSTR, w};
@@ -481,6 +484,25 @@ fn left_behind(exe: &str, listed: &[String], running: &HashSet<String>) -> bool 
     !running.contains(exe) && newest(listed.iter().filter(|p| name(p) == name(exe))).is_some_and(|p| p != exe)
 }
 
+/// One program under two paths: it hides its own, and Windows listed the new version after the icon was announced, so the
+/// announced icon still carries the old one (NVIDIA Settings after a driver update).
+fn same_program(a: &str, b: &str, running: &HashSet<String>) -> bool {
+    let name = |p: &str| p.rsplit('\\').next().map(str::to_string);
+    a == b || (!running.contains(a) && !running.contains(b) && name(a) == name(b))
+}
+
+/// Two programs (path, tooltip) Windows lists for what is one icon: same tooltip, and at least one hides its path
+/// (« NVIDIA Settings », from the display driver's container and from the NVIDIA app's, both running).
+fn one_icon(a: &(String, String), b: &(String, String), running: &HashSet<String>) -> bool {
+    a.0 != b.0 && !a.1.is_empty() && a.1 == b.1 && !(running.contains(&a.0) && running.contains(&b.0))
+}
+
+/// `e`, known from Windows' list only, repeats an icon already `shown`, or that of a more recent program of the list.
+fn repeated(e: &(String, String), shown: &[(String, String)], listed: &[(String, String)], running: &HashSet<String>) -> bool {
+    shown.iter().any(|s| one_icon(e, s, running))
+        || listed.iter().any(|o| one_icon(e, o, running) && newest([(&e.0).min(&o.0), (&e.0).max(&o.0)].into_iter()) == Some(&o.0))
+}
+
 static RUNNING: Lazy<Mutex<Option<(Instant, Vec<(u32, String)>)>>> = Lazy::new(|| Mutex::new(None));
 
 /// `processes()` cached for 2 s (the popup refreshes while open).
@@ -574,7 +596,7 @@ fn runs(running: &HashSet<String>, exe_lower: &str) -> bool {
 
 /// The live tray apps still running that the registry list left out.
 fn unlisted(listed: &HashSet<String>, live: Vec<String>, running: &HashSet<String>) -> Vec<String> {
-    live.into_iter().filter(|exe| !listed.contains(exe) && runs(running, exe) && !is_shell_owned(exe)).collect()
+    live.into_iter().filter(|exe| !listed.iter().any(|l| same_program(l, exe, running)) && runs(running, exe) && !is_shell_owned(exe)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,6 +675,7 @@ pub fn list() -> Vec<TrayIcon> {
     let seen = SEEN_NAMES.lock().clone();
     let now = Instant::now();
     let mut covered_exes: HashSet<String> = HashSet::new();
+    let mut shown: Vec<(String, String)> = Vec::new();
     let mut out = Vec::new();
 
     // First emit live icons tracked directly by `tray_host` so multi-icon apps and live `szTip` tooltips stay intact.
@@ -666,7 +689,8 @@ pub fn list() -> Vec<TrayIcon> {
         if live.hidden {
             continue;
         }
-        let reg = entries.iter().find(|e| e.exe.to_ascii_lowercase() == lower);
+        let reg = entries.iter().find(|e| same_program(&e.exe.to_ascii_lowercase(), &lower, &running));
+        shown.push((lower.clone(), reg.map(|r| r.tooltip.clone()).unwrap_or_default()));
         let tip = live.tip.as_deref().filter(|s| !s.is_empty());
         let name = tip
             .and_then(|t| candidates_for(&live.exe, t).into_iter().next())
@@ -694,9 +718,22 @@ pub fn list() -> Vec<TrayIcon> {
     }
 
     // Fall back to registry entries (`NotifyIconSettings` / `IconStreams`) for apps started before `tray_host` began listening.
-    for e in entries {
-        let lower = e.exe.to_ascii_lowercase();
-        if covered_exes.contains(&lower) || ABSENT.lock().contains(&lower, now, ABSENT_TTL) {
+    let rest: Vec<Entry> = entries
+        .into_iter()
+        .filter(|e| {
+            let lower = e.exe.to_ascii_lowercase();
+            !covered_exes.iter().any(|c| same_program(c, &lower, &running)) && !ABSENT.lock().contains(&lower, now, ABSENT_TTL)
+        })
+        .collect();
+    let listed: Vec<(String, String)> = rest.iter().map(|e| (e.exe.to_ascii_lowercase(), e.tooltip.clone())).collect();
+    for (e, known) in rest.into_iter().zip(&listed) {
+        let lower = known.0.clone();
+        let has_menu = tray_host::clickable(&lower);
+        // Before the next check: the program left out may be the one that owns the icon.
+        if !has_menu && lower != own {
+            tray_host::ask_again(&pids(&lower));
+        }
+        if repeated(known, &shown, &listed, &running) {
             continue;
         }
         let name = seen
@@ -711,10 +748,6 @@ pub fn list() -> Vec<TrayIcon> {
                 IconSource::Snapshot => e.snapshot.as_ref().map(|png| format!("data:image/png;base64,{}", STANDARD.encode(png))),
             })
         });
-        let has_menu = tray_host::clickable(&lower);
-        if !has_menu && lower != own {
-            tray_host::ask_again(&pids(&lower));
-        }
         out.push(TrayIcon { id: e.id, name: apps_enum::tidy_name(&clean_name(&name)).to_string(), is_self: lower == own, exe: e.exe, icon_png, is_hidden_overflow: !e.promoted, has_menu });
     }
     // Taskbar-promoted icons first, then alphabetical (stable while apps come and go).
@@ -1243,6 +1276,113 @@ fn target_by_id(id: &str) -> Result<Target, String> {
     Ok(Target { pids: pids_of(&lower).into_iter().collect(), candidates: candidates_for(&e.exe, &e.tooltip), exe: e.exe })
 }
 
+/// Right click the icon so the app shows its own menu. A Win32 menu (`#32768`) and an Electron one open at the
+/// cursor; a XAML host (Xbox PC Tray) asks Windows for its tray icon's rect and lands at the hidden taskbar's
+/// corner, far from the bar — such a popup is moved next to the click once it appears.
+fn menu_at_cursor(id: &str, t: &Target) -> Result<Outcome, String> {
+    let before: Vec<isize> = popups(&t.pids).iter().map(|h| h.0 as isize).collect();
+    let at = cursor_pos();
+    if !(tray_host::click_by_id(id, Click::Right) || tray_host::click(&t.exe.to_ascii_lowercase(), Click::Right)) {
+        return Err("this app does not answer clicks on its icon".into());
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        if let Some(hwnd) = popups(&t.pids).into_iter().find(|h| !before.contains(&(h.0 as isize))) {
+            bring_menu(hwnd, at);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(Outcome::Invoked)
+}
+
+fn cursor_pos() -> POINT {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    p
+}
+
+/// Visible top-level windows of these processes that sit on screen (apps park helpers at -32000).
+fn popups(pids: &HashSet<u32>) -> Vec<HWND> {
+    struct Ctx<'a> {
+        pids: &'a HashSet<u32>,
+        out: Vec<HWND>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if ctx.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            let mut r = RECT::default();
+            // On some screen, wherever it is: a second screen to the left has negative positions too.
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && r.right - r.left >= 40 && r.bottom - r.top >= 32 && !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid() {
+                ctx.out.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { pids, out: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.out
+}
+
+/// Where a menu of `size` goes for a click at `at` on `screen`: above the pointer, under it when the bar is at the top.
+fn menu_spot(at: POINT, size: (i32, i32), screen: &RECT) -> (i32, i32) {
+    let (left, top) = (screen.left + 8, screen.top + 8);
+    let above = at.y - size.1 - 8;
+    let y = if above >= top { above } else { at.y + 8 };
+    ((at.x - size.0 + 12).clamp(left, (screen.right - size.0 - 8).max(left)), y.clamp(top, (screen.bottom - size.1 - 8).max(top)))
+}
+
+/// Move a popup that opened away from the click (a XAML menu host lands by the hidden taskbar corner) to just
+/// above the cursor; menus already at the click (`#32768`, Electron) and small popups are left alone. The host
+/// puts itself back on its own layout pass and grows as it opens, so the move is repeated for a moment until it
+/// stays.
+fn bring_menu(hwnd: HWND, at: POINT) -> bool {
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return false;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..len]);
+    let near = at.x >= r.left - 48 && at.x <= r.right + 48 && at.y >= r.top - 48 && at.y <= r.bottom + 48;
+    // A window with a title bar is the app itself opening, not its menu.
+    let titled = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+    if w < 100 || h < 60 || near || titled || class == "#32768" {
+        return false;
+    }
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
+        return false;
+    }
+    let start = Instant::now();
+    let mut moved = false;
+    while start.elapsed() < Duration::from_millis(450) {
+        if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+            break;
+        }
+        let mut cur = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut cur) }.is_err() {
+            break;
+        }
+        let (cw, ch) = (cur.right - cur.left, cur.bottom - cur.top);
+        let (x, y) = menu_spot(at, (cw, ch), &info.rcMonitor);
+        if cur.left != x || cur.top != y {
+            if unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok() {
+                moved = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    moved
+}
+
 /// Open / Settings / Quit for a tray app. lucent's own entry is refused (the dock opens its
 /// Settings modal or runs the restore-and-quit path itself).
 pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
@@ -1255,12 +1395,9 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
     match action {
         Action::Open | Action::Settings => open_target(&target),
         Action::Click if !clickable => open_target(&target),
-        Action::Click | Action::DoubleClick | Action::Menu => {
-            let click = match action {
-                Action::Click => Click::Left,
-                Action::DoubleClick => Click::Double,
-                _ => Click::Right,
-            };
+        Action::Menu => menu_at_cursor(id, &target),
+        Action::Click | Action::DoubleClick => {
+            let click = if action == Action::Click { Click::Left } else { Click::Double };
             // Route to the exact `(hwnd, uid)` / GUID first when known, then fall back to exe lookup.
             if tray_host::click_by_id(id, click) || tray_host::click(&exe, click) {
                 Ok(Outcome::Invoked)
@@ -1278,6 +1415,17 @@ pub fn act(id: &str, action: Action) -> Result<Outcome, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_app_menu_opens_beside_the_click_on_any_screen() {
+        use super::{POINT, RECT, menu_spot};
+        // A second screen to the left of the main one, bar at the bottom: above the pointer, on that screen.
+        let left = RECT { left: -2560, top: 0, right: 0, bottom: 1440 };
+        assert_eq!(menu_spot(POINT { x: -1000, y: 1400 }, (300, 400), &left), (-1288, 992));
+        // Bar at the top: under the pointer, never over it. Near an edge it stays on the screen.
+        assert_eq!(menu_spot(POINT { x: -2550, y: 20 }, (300, 400), &left), (-2552, 28));
+        assert_eq!(menu_spot(POINT { x: -4, y: 1400 }, (300, 2000), &left), (-308, 8));
+    }
+
     #[test]
     fn a_silent_notifier_opens_its_own_app() {
         use super::super::app_search::AppHit;
@@ -1502,6 +1650,25 @@ mod tests {
         };
         assert_eq!(shown("nv.exe"), [listed[0].clone()], "hidden path: the last installed");
         assert_eq!(shown(&listed[1]), [listed[1].clone()], "a path that is really running stays");
+        // The icon was announced before Windows listed the new version: still one program.
+        let (hidden, both) = (HashSet::from(["nv.exe".to_string()]), HashSet::from([listed[0].clone(), listed[1].clone()]));
+        assert!(unlisted(&HashSet::from([listed[0].clone()]), vec![listed[1].clone()], &hidden).is_empty());
+        assert!(!same_program(&listed[0], &listed[1], &both), "two versions that both run are two programs");
+        assert!(!same_program(r"c:\a\nv.exe", r"c:\a\other.exe", &hidden));
+
+        // Two programs for one icon: the announced one, else the last installed, never none.
+        let named = |exe: &String, tip: &str| (exe.clone(), tip.to_string());
+        let gone = dir.join("app").join("other.exe").to_string_lossy().to_ascii_lowercase();
+        let pair = [named(&listed[0], "NVIDIA Settings"), named(&gone, "NVIDIA Settings")];
+        let left = |shown: &[(String, String)], running: &HashSet<String>| pair.iter().filter(|e| !repeated(e, shown, &pair, running)).count();
+        let one_hides = HashSet::from(["nv.exe".to_string(), gone.clone()]);
+        assert_eq!(left(&[], &one_hides), 1);
+        assert!(!repeated(&pair[0], &[], &pair, &one_hides) && repeated(&pair[0], &pair[1..], &[], &one_hides));
+        assert_eq!(left(&[], &HashSet::from([listed[0].clone(), gone.clone()])), 2, "two apps that merely share a name");
+        let unnamed = [named(&listed[0], ""), named(&gone, "")];
+        assert!(!unnamed.iter().any(|e| repeated(e, &[], &unnamed, &one_hides)), "no tooltip says nothing");
+        let missing = [named(&listed[2], "a"), named(&gone, "a")];
+        assert_eq!(missing.iter().filter(|e| !repeated(e, &[], &missing, &one_hides)).count(), 1, "neither file can be read: still one");
         let _ = std::fs::remove_dir_all(dir);
     }
 

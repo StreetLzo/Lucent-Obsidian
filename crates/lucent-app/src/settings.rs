@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use lucent_core::graphics;
 use lucent_core::i18n::{Lang, Text, tr as native, ui as tr, ui_dyn, ui_fill};
 use lucent_core::providers::prayer_times;
-use lucent_core::storage::settings::{MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
+use lucent_core::storage::settings::{LaunchMethod, MAX_BAR_EXTRA, MAX_BAR_HEIGHT, MAX_TRAY_ICON_SIZE, MIN_BAR_HEIGHT, MIN_TRAY_ICON_SIZE, Settings, WorldClock};
 use lucent_render::{Gpu, Quad, Rgba};
 use windows::Win32::Foundation::RECT;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -377,6 +377,18 @@ struct Row {
     show: GetB,
 }
 
+impl Row {
+    fn hint_key(&self, s: &Settings) -> Option<&'static str> {
+        match self.label {
+            Label::Key("settings.launchMethod") => Some(match s.launch_method {
+                LaunchMethod::Registry => "settings.launchRegistryHint",
+                LaunchMethod::TaskScheduler => "settings.launchTaskSchedulerHint",
+            }),
+            _ => self.hint,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Sec {
     tab: Tab,
@@ -414,6 +426,7 @@ pub fn setup_row(provider: &str) -> Option<usize> {
         "grok" => ("xai_management_key", ""),
         "deepseek" => ("deepseek_api_key", ""),
         "glm" => ("glm_api_key", ""),
+        "minimax" => ("minimax_api_key", ""),
         "stripe" => ("stripe_api_key", ""),
         "polar" => ("polar_access_token", ""),
         "dodo" => ("dodo_api_key", ""),
@@ -919,7 +932,7 @@ fn set_clock_zone<const N: usize>(s: &mut Settings, v: &str) {
 type Account = (&'static str, &'static [(&'static str, &'static str)], Option<&'static str>);
 
 /// `AI_ACCOUNTS` / `OTHER_ACCOUNTS`: name, (secret, label) fields, note.
-const AI_ACCOUNTS: [Account; 7] = [
+const AI_ACCOUNTS: [Account; 8] = [
     ("Claude", &[("claude_session_key", "account.claude.session"), ("claude_oauth_token", "account.claude.oauth")], Some("account.claude.note")),
     ("ChatGPT", &[("chatgpt_access_token", "account.chatgpt.token"), ("chatgpt_account_id", "account.chatgpt.account")], Some("account.chatgpt.note")),
     ("Gemini", &[("gemini_api_key", "account.gemini.chatKey"), ("gemini_oauth_token", "account.gemini.token"), ("gemini_project_id", "account.gemini.project")], None),
@@ -927,6 +940,7 @@ const AI_ACCOUNTS: [Account; 7] = [
     ("Grok (xAI)", &[("xai_management_key", "account.grok.key"), ("xai_team_id", "account.grok.team")], None),
     ("DeepSeek", &[("openrouter_api_key", "account.deepseek.openrouter"), ("deepseek_api_key", "account.apiKey")], None),
     ("GLM (Z.ai)", &[("glm_api_key", "account.glm.key")], None),
+    ("MiniMax", &[("minimax_api_key", "account.minimax.key")], None),
 ];
 /// « Sign in with … » for the AI accounts whose official CLI can sign in (`accounts::AI_PROVIDERS`).
 fn sign_in_button(section: &str) -> Option<&'static [(Label, Cmd)]> {
@@ -1063,6 +1077,23 @@ fn calendar_status(c: &Ctx) -> String {
         "error" => format!("{} · {}", tr(c.lang, "settings.status.error"), text(p, "error")),
         _ if c.secrets.iter().any(|s| s == "ics_urls") => tr(c.lang, "common.loading").into(),
         _ => tr(c.lang, "settings.status.unconfigured").into(),
+    }
+}
+
+/// The MiniMax account row: the poller's state for the stored key, with the readable error (invalid key, wrong
+/// region…) when reading the quota failed; the same message the widget tile shows.
+fn minimax_status(c: &Ctx) -> String {
+    if !c.secrets.iter().any(|s| s == "minimax_api_key") {
+        return tr(c.lang, "settings.status.unconfigured").into();
+    }
+    let p = c.data.provider("minimax");
+    match text(p, "status") {
+        "ok" | "simulated" => tr(c.lang, "settings.status.ok").into(),
+        "error" => {
+            let e = text(p, "error");
+            if e.is_empty() { tr(c.lang, "settings.status.error").into() } else { format!("{} · {}", tr(c.lang, "settings.status.error"), e) }
+        }
+        _ => tr(c.lang, "common.loading").into(),
     }
 }
 
@@ -1261,8 +1292,21 @@ fn build() -> Table {
         }),
     );
     b.row(K("settings.showSeconds"), Some("settings.showSecondsHint"), toggle!(show_seconds));
-    // shortcut: only the setting is saved here; writing the Run key needs the user's go-ahead and lands in Step 4b.
     b.row(K("settings.launchAtLogin"), None, toggle!(launch_at_login));
+    b.row(
+        K("settings.launchMethod"),
+        None,
+        seg(
+            &["registry", "taskScheduler"],
+            |s| match s.launch_method {
+                LaunchMethod::Registry => "registry".into(),
+                LaunchMethod::TaskScheduler => "taskScheduler".into(),
+            },
+            |s, v| s.launch_method = if v == "taskScheduler" { LaunchMethod::TaskScheduler } else { LaunchMethod::Registry },
+            |l, v| tr(l, if v == "taskScheduler" { "settings.launchTaskScheduler" } else { "settings.launchRegistry" }).into(),
+        ),
+    )
+    .show = |s| s.launch_at_login;
     // One lone Win press cannot do both.
     b.row(
         K("settings.winKeyMenu"),
@@ -1594,6 +1638,21 @@ fn build() -> Table {
         for (secret, label) in fields {
             b.row(K(label), None, Ctl::Secret(secret));
         }
+        if name == "MiniMax" {
+            b.row(
+                K("settings.minimaxRegion"),
+                Some("settings.minimaxRegionHint"),
+                Ctl::Seg {
+                    values: &["cn", "global"],
+                    get: |s| s.providers.minimax_region.clone(),
+                    set: |s, v| s.providers.minimax_region = v.into(),
+                    name: |l, v| tr(l, if v == "global" { "minimax.region.global" } else { "minimax.region.cn" }).to_string(),
+                    dot: None,
+                },
+            );
+            // Key state / full readable error (the tile's message may not fit on a small widget).
+            b.row(Label::None, None, Ctl::Info(minimax_status, None));
+        }
     }
     b.sec(K("settings.otherAccounts"), None);
     for (name, fields, note) in OTHER_ACCOUNTS {
@@ -1638,6 +1697,7 @@ fn build() -> Table {
     b.row(Raw("Gemini"), None, toggle!(automations.ai_reset.gemini));
     b.row(Raw("Antigravity"), None, toggle!(automations.ai_reset.antigravity));
     b.row(Raw("GLM (Z.ai)"), None, toggle!(automations.ai_reset.glm));
+    b.row(Raw("MiniMax"), None, toggle!(automations.ai_reset.minimax));
     b.sec(K("settings.rule2"), Some("settings.rule2Desc"));
     b.row(K("common.enabled"), None, Ctl::Rule("aiLimitWarning", |s| s.automations.ai_limit_warning.enabled, |s, v| s.automations.ai_limit_warning.enabled = v));
     b.row(
@@ -1754,14 +1814,16 @@ fn update_notes(v: &serde_json::Value) -> Vec<String> {
 }
 
 /// Rows matching the sidebar search, best first: titles, hints and section names, in `lang` and English.
-fn search(lang: Lang, q: &str) -> Vec<usize> {
+fn search(lang: Lang, q: &str, s: &Settings) -> Vec<usize> {
     let tb = table();
-    let all: Vec<usize> = (0..tb.rows.len()).collect();
+    let all: Vec<usize> = (0..tb.rows.len())
+        .filter(|&i| !matches!(tb.rows[i].label, Label::Key("settings.launchMethod")) || (tb.rows[i].show)(s))
+        .collect();
     let mut hits = lucent_core::search::filter(all, q, |&i| {
         let r = &tb.rows[i];
         let sec = tb.secs[r.sec].title;
         let mut v = vec![row_title(lang, i), row_title(Lang::En, i), sec.text(lang), sec.text(Lang::En)];
-        if let Some(h) = r.hint {
+        if let Some(h) = r.hint_key(s) {
             v.push(tr(lang, h).into());
             v.push(tr(Lang::En, h).into());
         }
@@ -2304,7 +2366,7 @@ impl State {
                 if k == KeyIn::Enter {
                     match f {
                         Focus::Search => {
-                            if let Some(&i) = search(lang, &self.query).first() {
+                            if let Some(&i) = search(lang, &self.query, s).first() {
                                 self.go(i);
                             }
                         }
@@ -2407,7 +2469,7 @@ impl State {
         let bottom = sb[1] + sb[3] - 8.0;
         let area = [sb[0] + 6.0, top, sb[2] - 12.0, bottom - top];
         if !self.query.trim().is_empty() {
-            let hits = search(lang, &self.query);
+            let hits = search(lang, &self.query, s);
             if hits.is_empty() {
                 ui.label(tr(lang, "settings.noMatch"), 12.0, 400, area[0], area[2], top + 16.0, Align::Center, t.muted);
             }
@@ -2479,7 +2541,7 @@ impl State {
         })
     }
 
-    fn hint(&self, row: &Row, lang: Lang) -> Option<(String, bool)> {
+    fn hint(&self, row: &Row, lang: Lang, s: &Settings) -> Option<(String, bool)> {
         if let (Ctl::Rule(rule, ..), Some((tested, line))) = (row.ctl, &self.tested) {
             if rule == *tested {
                 return Some((line.clone(), true));
@@ -2494,7 +2556,7 @@ impl State {
         if matches!(row.label, Label::Bi(_, "Glass notch over games")) {
             return Some((lucent_core::i18n::bi(lang, "Réduit un peu les images par seconde, et NVIDIA ne peut plus enregistrer le jeu", "Lowers the frame rate a little, and NVIDIA can no longer record the game").to_string(), false));
         }
-        row.hint.map(|h| (tr(lang, h).to_string(), false))
+        row.hint_key(s).map(|h| (tr(lang, h).to_string(), false))
     }
 
     fn place_results(&self, kind: Custom, s: &Settings, c: &Ctx) -> (Vec<(String, String, Place)>, bool) {
@@ -2632,7 +2694,7 @@ impl State {
         let natural = self.natural(ui, row, s, c);
         let below = !labelled || natural.0 > inner * 0.58;
         let label_w = if below { inner } else { inner - natural.0 - 18.0 };
-        let hint_lines = match self.hint(row, c.lang) {
+        let hint_lines = match self.hint(row, c.lang, s) {
             Some((h, _)) => self.wrap_text(ui, &h, 11.5, label_w).len(),
             None => 0,
         };
@@ -2796,7 +2858,7 @@ impl State {
         let inner = [rect[0] + INSET, rect[1], rect[2] - 2.0 * INSET, rect[3]];
         let labelled = !matches!(row.label, Label::None);
         if labelled {
-            let hint = self.hint(row, lang);
+            let hint = self.hint(row, lang, s);
             let lines = hint.as_ref().map(|(h, _)| self.wrap_text(ui, h, 11.5, g.label_w)).unwrap_or_default();
             let th = 18.0 + lines.len() as f32 * 15.0;
             let top = if g.below { rect[1] + 14.0 } else { rect[1] + (rect[3] - th) / 2.0 };
@@ -3138,6 +3200,7 @@ impl State {
             let (action, via) = match *id {
                 "gemini" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaGemini")),
                 "deepseek" | "glm" | "gemma" | "nemotron" => (tr(lang, "aichat.getKey"), tr(lang, "aichat.viaOpenRouter")),
+                "minimax" => (tr(lang, "aichat.addKey"), tr(lang, "account.minimax.key")),
                 other => (tr(lang, ["account.signIn.claude", "account.signIn.chatgpt", "account.signIn.antigravity"][["claude", "chatgpt", "antigravity"].iter().position(|a| *a == other).unwrap_or(0)]), tr(lang, "aichat.viaCli")),
             };
             // A ready AI needs nothing more: its button goes.
@@ -3152,6 +3215,7 @@ impl State {
                 match *id {
                     "gemini" => p.acts.push(Act::Open(GEMINI_KEY_URL.into())),
                     "deepseek" | "glm" | "gemma" | "nemotron" => p.acts.push(Act::Open(OPENROUTER_KEY_URL.into())),
+                    "minimax" => p.acts.push(Act::Setup("minimax".into())),
                     id => p.acts.push(Act::SignIn(id)),
                 }
             }
@@ -3571,6 +3635,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_method_selector_follows_the_switch_and_keeps_the_choice() {
+        let rows = &table().rows;
+        let i = rows.iter().position(|r| matches!(r.label, Label::Key("settings.launchAtLogin"))).unwrap();
+        let Ctl::Toggle(_, enable) = rows[i].ctl else { panic!("launch switch missing") };
+        let row = &rows[i + 1];
+        assert!(matches!(row.label, Label::Key("settings.launchMethod")));
+        let Ctl::Seg { values, get, set, .. } = row.ctl else { panic!("launch method selector missing") };
+        let mut s = Settings::default();
+        let title = row.label.text(Lang::En);
+        for (choice, method, hint) in [
+            ("registry", LaunchMethod::Registry, "settings.launchRegistryHint"),
+            ("taskScheduler", LaunchMethod::TaskScheduler, "settings.launchTaskSchedulerHint"),
+        ] {
+            assert!(values.contains(&choice));
+            enable(&mut s, true);
+            assert!((row.show)(&s));
+            assert!(search(Lang::En, &title, &s).contains(&(i + 1)));
+            set(&mut s, choice);
+            assert!(s.launch_at_login);
+            assert_eq!(s.launch_method, method);
+            assert_eq!(row.hint_key(&s), Some(hint));
+            assert!(has(hint));
+            enable(&mut s, false);
+            assert!(!(row.show)(&s));
+            assert!(!search(Lang::En, &title, &s).contains(&(i + 1)));
+            enable(&mut s, true);
+            assert_eq!(get(&s), choice);
+        }
+    }
+
+    #[test]
     fn the_chosen_tab_shows_on_light_themes_too() {
         for (id, ink) in [("black", 1.0), ("beige", 1.0), ("liquid-glass", 1.0), ("frost", 0.0), ("old-rose", 0.0)] {
             assert_eq!(veil(&theme::theme(id, "#0A84FF"), 0.1)[0], ink, "{id}");
@@ -3613,6 +3708,34 @@ mod tests {
             assert!(old.id == id && old.icon_theme && old.surface != new.surface, "{id}");
             assert!(crate::widgets::brand::capsule_png(id).and_then(crate::ui::icons::icon_mips).is_some() && crate::widgets::brand::stone_image(id).is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn the_minimax_account_row_shows_the_full_error_from_the_poller() {
+        let stored = vec!["minimax_api_key".to_string()];
+        let none: Vec<String> = Vec::new();
+        let mut data = Data::default();
+        // No stored key: « Not set up », whatever the poller last said.
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &none };
+        assert_eq!(minimax_status(&c), "Not set up");
+        // A stored key whose quota read failed shows the same readable message as the widget tile, in full.
+        let msg = "MiniMax subscription key is invalid or expired (use an M Plan key)";
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        let c = Ctx { lang: Lang::En, data: &data, secrets: &stored };
+        assert_eq!(minimax_status(&c), format!("Error · {msg}"));
+        // A key stored but not polled yet: loading; a good read: connected.
+        let fresh = Data::default();
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &fresh, secrets: &stored }), "Loading…");
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "ok", "data": {"tiers": []}}));
+        assert_eq!(minimax_status(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), "Connected");
+        // The Accounts table carries that unlabelled status row inside the MiniMax section, after the region row.
+        let tb = table();
+        let sec = tb.secs.iter().position(|s| matches!(s.title, Label::Raw("MiniMax"))).unwrap();
+        let row = tb.rows.iter().find(|r| r.sec == sec && matches!(r.ctl, Ctl::Info(..))).expect("MiniMax status row");
+        assert!(matches!(row.label, Label::None), "the error needs the row's full width");
+        let Ctl::Info(f, None) = row.ctl else { panic!("plain status row") };
+        data.apply("provider:update", serde_json::json!({"id": "minimax", "status": "error", "error": msg}));
+        assert_eq!(f(&Ctx { lang: Lang::En, data: &data, secrets: &stored }), format!("Error · {msg}"));
     }
 
     fn has(key: &str) -> bool {
@@ -3728,11 +3851,12 @@ mod tests {
 
     #[test]
     fn search_finds_settings_in_both_languages() {
-        let first = |lang, q| search(lang, q).first().map(|&i| table().rows[i].label).map(|l| l.text(Lang::En));
+        let s = Settings::default();
+        let first = |lang, q| search(lang, q, &s).first().map(|&i| table().rows[i].label).map(|l| l.text(Lang::En));
         assert_eq!(first(Lang::Fr, "plein écran").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
         assert_eq!(first(Lang::Fr, "fullscreen").as_deref(), Some(tr(Lang::En, "settings.hideFullscreen")));
-        assert!(search(Lang::En, "deepseek").iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Secret("deepseek_api_key"))));
-        assert!(search(Lang::En, "zzzzqqq").is_empty());
+        assert!(search(Lang::En, "deepseek", &s).iter().any(|&i| matches!(table().rows[i].ctl, Ctl::Secret("deepseek_api_key"))));
+        assert!(search(Lang::En, "zzzzqqq", &s).is_empty());
     }
 
     #[test]
