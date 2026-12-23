@@ -1,6 +1,11 @@
 name: benchmark
 on:
   workflow_dispatch:
+    inputs:
+      skip_runtime:
+        description: Skip NSIS build and 3-way runtime benchmark (DX12 shader bench only)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -24,16 +29,19 @@ jobs:
           if (Test-Path $exe) { Copy-Item $exe bench-out\bench_perf.exe -Force }
 
       - name: NSIS
+        if: ${{ !inputs.skip_runtime }}
         run: |
           if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
 
       - name: Build fork installer
+        if: ${{ !inputs.skip_runtime }}
         shell: powershell
         run: |
           Remove-Item -Recurse -Force C:/BuildCache/lucent-optimized/dist/bundle -ErrorAction Ignore
           ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
 
       - name: 3-way real runtime benchmark (2.1.6 vs Upstream 3.0.27 vs Fork)
+        if: ${{ !inputs.skip_runtime }}
         shell: powershell
         run: |
           ./scripts/bench-runtime.ps1 -SetupDir C:/BuildCache/lucent-optimized/dist/bundle/nsis -OutDir bench-out

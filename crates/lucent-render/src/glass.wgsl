@@ -29,9 +29,9 @@ struct BlurU {
     offset: f32,      // Kawase offset in half texels
     center_w: f32,    // normalized center weight for linear-sampled Gaussian
     dir: vec2f,       // Gaussian texel step along one axis
-    pairs: u32,       // active bilinear tap pairs (1..=6)
+    pairs: u32,       // active bilinear tap pairs (1..=9)
     _pad: u32,
-    taps: array<vec4f, 6>, // (offset_in_dir_steps, normalized_weight, 0, 0)
+    taps: array<vec4f, 9>, // (offset_in_texels, normalized_weight, 0, 0)
 }
 
 @group(0) @binding(0) var t_in: texture_2d<f32>;
@@ -70,7 +70,7 @@ fn fs_up(v: VsOut) -> @location(0) vec4f {
 @fragment
 fn fs_gauss(v: VsOut) -> @location(0) vec4f {
     var sum = tap(v.uv) * bu.center_w;
-    let count = min(bu.pairs, 6u);
+    let count = min(bu.pairs, 9u);
     for (var i = 0u; i < count; i++) {
         let t = bu.taps[i];
         let step = bu.dir * t.x;

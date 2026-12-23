@@ -1,5 +1,5 @@
 //! Pure-Rust DX12 shader & CPU microbenchmark comparing the upstream `7682985`
-//! baseline shaders against the optimized `StreetLzo/Lucent-Obsidian` shaders.
+//! baseline shaders against the optimized Lucent Obsidian shaders.
 //!
 //! Run with:
 //!   cargo run --release --example bench_perf -p lucent-render -- --json bench-out/dx12-bench.json
@@ -32,7 +32,7 @@ struct NewBlurU {
     dir: [f32; 2],
     pairs: u32,
     _pad: u32,
-    taps: [[f32; 4]; 6],
+    taps: [[f32; 4]; 9],
 }
 
 #[repr(C)]
@@ -54,35 +54,41 @@ struct CompU {
 }
 
 /// Exact copy of `gaussian_pairs` in `crates/lucent-render/src/lib.rs`.
-fn gaussian_pairs(sigma: f32) -> (f32, u32, [[f32; 4]; 6]) {
+fn gaussian_pairs(sigma: f32) -> (f32, u32, [[f32; 4]; 9]) {
     let sigma = sigma.max(0.5);
     let k = -0.5 / (sigma * sigma);
     let taps = (3.5 * sigma).ceil().clamp(1.0, 12.0) as usize;
-    let mut weights = [0.0f32; 12];
+    let mut texel_w = [0.0f32; 19]; // indices 1..=18 (max 1.5 * 12 = 18)
     let mut wsum = 1.0f32;
-    for (i, w) in weights.iter_mut().take(taps).enumerate() {
-        let x = (i + 1) as f32;
-        *w = (k * x * x).exp();
-        wsum += 2.0 * *w;
-    }
-    let mut out = [[0.0f32; 4]; 6];
-    let mut pairs = 0usize;
-    let mut i = 0usize;
-    while i < taps {
-        let a = (i + 1) as f32;
-        let wa = weights[i];
-        if i + 1 < taps {
-            let b = (i + 2) as f32;
-            let wb = weights[i + 1];
-            let wp = wa + wb;
-            let offset = (a * wa + b * wb) / wp;
-            out[pairs] = [offset, wp / wsum, 0.0, 0.0];
-            i += 2;
+    let mut max_idx = 0usize;
+    for i in 1..=taps {
+        let x = i as f32;
+        let w = (k * x * x).exp();
+        wsum += 2.0 * w;
+        if i % 2 == 1 {
+            let m = (3 * i - 1) / 2;
+            texel_w[m] += 0.5 * w;
+            texel_w[m + 1] += 0.5 * w;
+            max_idx = max_idx.max(m + 1);
         } else {
-            out[pairs] = [a, wa / wsum, 0.0, 0.0];
-            i += 1;
+            let m = (3 * i) / 2;
+            texel_w[m] += w;
+            max_idx = max_idx.max(m);
         }
-        pairs += 1;
+    }
+    let mut out = [[0.0f32; 4]; 9];
+    let mut pairs = 0usize;
+    let mut idx = 1usize;
+    while idx <= max_idx {
+        let wa = texel_w[idx];
+        let wb = if idx + 1 <= max_idx { texel_w[idx + 1] } else { 0.0 };
+        let wp = wa + wb;
+        if wp > 0.0 {
+            let offset = (idx as f32 * wa + (idx + 1) as f32 * wb) / wp;
+            out[pairs] = [offset, wp / wsum, 0.0, 0.0];
+            pairs += 1;
+        }
+        idx += 2;
     }
     (1.0 / wsum, pairs as u32, out)
 }
@@ -97,9 +103,9 @@ struct BlurU {
     offset: f32,      // Kawase offset in half texels
     center_w: f32,    // normalized center weight for linear-sampled Gaussian
     dir: vec2f,       // Gaussian texel step along one axis
-    pairs: u32,       // active bilinear tap pairs (1..=6)
+    pairs: u32,       // active bilinear tap pairs (1..=9)
     _pad: u32,
-    taps: array<vec4f, 6>, // (offset_in_dir_steps, normalized_weight, 0, 0)
+    taps: array<vec4f, 9>, // (offset_in_texels, normalized_weight, 0, 0)
 }";
     let old_blur_u = "\
 struct BlurU {
@@ -116,7 +122,7 @@ struct BlurU {
 @fragment
 fn fs_gauss(v: VsOut) -> @location(0) vec4f {
     var sum = tap(v.uv) * bu.center_w;
-    let count = min(bu.pairs, 6u);
+    let count = min(bu.pairs, 9u);
     for (var i = 0u; i < count; i++) {
         let t = bu.taps[i];
         let step = bu.dir * t.x;
@@ -381,8 +387,8 @@ fn bench_gauss(
     let old_v_u = make_u_buf(bytemuck::bytes_of(&OldBlurU { halfpixel: [0.5 / w as f32, 0.5 / h as f32], offset: 1.0, sigma, dir: [0.0, 1.5 / h as f32], _pad: [0.0; 2] }), "old_v");
 
     let (center_w, pairs, taps) = gaussian_pairs(sigma);
-    let new_h_u = make_u_buf(bytemuck::bytes_of(&NewBlurU { halfpixel: [0.5 / w as f32, 0.5 / h as f32], offset: 1.0, center_w, dir: [1.5 / w as f32, 0.0], pairs, _pad: 0, taps }), "new_h");
-    let new_v_u = make_u_buf(bytemuck::bytes_of(&NewBlurU { halfpixel: [0.5 / w as f32, 0.5 / h as f32], offset: 1.0, center_w, dir: [0.0, 1.5 / h as f32], pairs, _pad: 0, taps }), "new_v");
+    let new_h_u = make_u_buf(bytemuck::bytes_of(&NewBlurU { halfpixel: [0.5 / w as f32, 0.5 / h as f32], offset: 1.0, center_w, dir: [1.0 / w as f32, 0.0], pairs, _pad: 0, taps }), "new_h");
+    let new_v_u = make_u_buf(bytemuck::bytes_of(&NewBlurU { halfpixel: [0.5 / w as f32, 0.5 / h as f32], offset: 1.0, center_w, dir: [0.0, 1.0 / h as f32], pairs, _pad: 0, taps }), "new_v");
 
     let make_bg = |view: &wgpu::TextureView, buf: &wgpu::Buffer, label: &str| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -773,7 +779,7 @@ fn main() {
 
     let pct_delta = |old_v: f64, new_v: f64| -> f64 { ((old_v - new_v) / old_v) * 100.0 };
 
-    println!("\n=== DX12 fs_gauss H+V (sigma=3.5: 12 taps -> 6 bilinear pairs, 24 exp() -> 0) ===");
+    println!("\n=== DX12 fs_gauss H+V (sigma=3.5: 12 taps (1.5 stride) -> 9 exact bilinear pairs (1.0 lattice), 24 exp() -> 0) ===");
     let mut gauss_json = Vec::new();
     for (label, w, h) in [("800x90 (1600x180 half)", 800u32, 90u32), ("1280x120 (2560x240 half)", 1280u32, 120u32)] {
         let (old_t, new_t, diff) = bench_gauss(&device, &queue, &old_shader, &new_shader, &sampler, &blur_layout, w, h, 3.5, warmup, iters);
