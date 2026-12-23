@@ -2967,6 +2967,7 @@ impl App {
     fn island_event(&mut self, event: WindowEvent) {
         let Some(is) = self.island.as_mut() else { return };
         if !matches!(event, WindowEvent::RedrawRequested) {
+            let carrying = is.is_carried();
             if is.window_event(&event) {
                 // Right-click: the media widget goes back on the dock.
                 self.island = None;
@@ -2975,7 +2976,7 @@ impl App {
                     self.dock_widget_back(item);
                 }
             }
-            if matches!(event, WindowEvent::Moved(_)) {
+            if matches!(event, WindowEvent::Moved(_)) && !carrying {
                 self.update_lures();
             }
             return;
@@ -3206,6 +3207,7 @@ impl App {
     /// away from the bar and stays on screen.
     fn tear_off(&mut self, event_loop: &ActiveEventLoop, i: usize, cmd: Command) {
         let count = self.pinned.len();
+        let had_island = self.island.is_some();
         self.command(i, Some(cmd), event_loop);
         // No Windows move loop for a card born out of the bar: the press belongs to the bar, and the loop on the new
         // window never sees the mouse — the card sat where it was born and appeared under the cursor only at release.
@@ -3221,6 +3223,17 @@ impl App {
                 let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
                 p.carry = Some((gx, gy));
                 p.panel.shift((cx - gx, cy - gy), true);
+            }
+        } else if !had_island && self.island.is_some() {
+            let cursor = overlay::cursor();
+            let top = self.bars.get(i).map(|b| b.dock.top());
+            if let (Some(is), Some((cx, cy))) = (self.island.as_mut(), cursor) {
+                let s = is.panel.scale as f32;
+                let (w, h) = (is.panel.card.0 * is.panel.sx() as f32, is.panel.card.1 * s);
+                let inset = (20.0 * s).round() as i32;
+                let gx = inset.min((w as i32 - inset).max(1));
+                let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
+                is.start_carry((gx, gy), (cx, cy));
             }
         }
         if let Some(bar) = self.bars.get_mut(i) {
@@ -5343,6 +5356,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
+        if self.island.as_ref().is_some_and(|is| is.is_carried()) {
+            if let Some(c) = overlay::cursor() {
+                let held = left_held();
+                let moved = self.island.as_mut().is_some_and(|is| is.step_carry(c, held, now));
+                if held && moved {
+                    self.update_lures();
+                }
+            }
+        }
         // Still dragging (Windows move loop): look again shortly, dock it the moment the button is let go.
         if left_held() && self.pinned.iter().any(|p| p.save_at.is_some_and(|t| now >= t)) {
             for p in self.pinned.iter_mut().filter(|p| p.save_at.is_some()) {
@@ -5538,7 +5560,9 @@ impl ApplicationHandler<UserEvent> for App {
         let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.idle_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
-        let next = if self.pinned.iter().any(|p| p.carry.is_some()) {
+        let carrying = self.pinned.iter().any(|p| p.carry.is_some())
+            || self.island.as_ref().is_some_and(|is| is.is_carried());
+        let next = if carrying {
             let tick = now + Duration::from_millis(8);
             Some(next.map_or(tick, |n| n.min(tick)))
         } else {
