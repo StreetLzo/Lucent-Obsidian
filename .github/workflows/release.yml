@@ -42,9 +42,16 @@ jobs:
 
       - name: Build installer
         shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           Remove-Item -Recurse -Force C:/BuildCache/lucent-optimized/dist/bundle -ErrorAction Ignore
-          ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe" -Sign
+          } else {
+            ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -53,3 +60,5 @@ jobs:
           files: |
             C:/BuildCache/lucent-optimized/dist/bundle/nsis/LucentObsidian_*_x64-setup.exe
             C:/BuildCache/lucent-optimized/dist/bundle/nsis/LucentObsidian_*_x64-setup.exe.sha256
+            C:/BuildCache/lucent-optimized/dist/bundle/nsis/LucentObsidian_*_x64-setup.exe.sig
+            C:/BuildCache/lucent-optimized/dist/bundle/nsis/latest.json
