@@ -30,9 +30,10 @@ pub fn is_dedicated() -> bool {
 /// Install the GPU genie renderer on a background thread so creating a dedicated DX12 device
 /// and compiling `genie.wgsl` never blocks the dock's first frame.
 pub fn install_async(gpu: Gpu) {
+    let bg = gpu.clone();
     if let Err(err) = std::thread::Builder::new()
         .name("lucent-genie-init".into())
-        .spawn(move || install(&gpu))
+        .spawn(move || install(&bg))
     {
         eprintln!("lucent-obsidian: genie init thread: {err}");
         install(&gpu);
