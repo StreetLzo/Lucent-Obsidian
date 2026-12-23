@@ -21,10 +21,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 static DEDICATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PIPELINE: parking_lot::Mutex<Option<Arc<GeniePipeline>>> = parking_lot::Mutex::new(None);
 
 /// True when the genie funnel renders on its own DX12 device/queue instead of sharing the dock's.
 pub fn is_dedicated() -> bool {
     DEDICATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drain any completed DX12 allocations on the genie device during idle/game trim.
+pub fn reclaim() {
+    if let Some(p) = PIPELINE.lock().as_ref() {
+        p.reclaim();
+    }
 }
 
 /// Install the GPU genie renderer on a background thread so creating a dedicated DX12 device
@@ -51,6 +59,7 @@ pub fn install(gpu: &Gpu) {
     DEDICATED.store(dedicated, std::sync::atomic::Ordering::Relaxed);
     let i = genie_gpu.adapter.get_info();
     let pipeline = Arc::new(GeniePipeline::new(&genie_gpu));
+    *PIPELINE.lock() = Some(pipeline.clone());
     lucent_core::perf::log(&format!(
         "genie renderer installed on {} ({:?}, {:?}, {}) in {:.1} ms",
         i.name,
