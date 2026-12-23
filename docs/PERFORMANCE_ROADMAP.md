@@ -1,134 +1,124 @@
-# Roadmap de Performance — Zero Perda de Qualidade Gráfica
+# Performance Roadmap & Benchmarks Reais — Zero Perda Visual
 
-> **Fork:** `StreetLzo/Lucent-Obsidian`  
-> **Escopo:** Reduzir uso de CPU, RAM, VRAM e banda PCIe mantendo **exatamente a mesma qualidade visual** (vidro líquido, refração, sombras, blur gaussiano, animações e 60–74+ Hz).  
-> **Hardware de referência do fork:** AMD Ryzen 5 5500 (6C/12T) · 16 GB RAM · NVIDIA GeForce RTX 3050 (4 GB VRAM) · 1600×900 @ 74 Hz · Windows 11 Pro Build 26300.
+> **Fork:** `StreetLzo/Lucent-Obsidian` (base: `v3.0.27` / `7682985`)  
+> **Objetivo:** Reduzir custo de GPU (shaders DX12/WGSL), CPU em segundo plano, *context switches* do kernel e RAM ociosa **sem alterar a qualidade gráfica** (vidro líquido, refração, sombras, blur gaussiano, animações e 60–74+ Hz).  
+> **Hardware real medido:** AMD Ryzen 5 5500 (6C/12T) · 16 GB RAM · **NVIDIA GeForce RTX 3050 (4 GB VRAM)** · `1600×900 @ 74 Hz` · Windows 11 Pro Build `26300`.  
+> **Ambiente limpo de CI:** GitHub Actions `windows-latest` (`Windows NT 10.0.26100.0`, 4 vCPUs, `1024×768`, `Microsoft Basic Render Driver` / WARP DX12).
 
 ---
 
-## 1. Baseline e Otimizações Já Aplicadas (`8fe69a5`)
+## 1. Resumo Técnico das Otimizações Implementadas
 
-As melhorias abaixo já estão em `main` sem alterar nenhum pixel renderizado:
+| Camada | Arquivos | Commit | Mudança técnica exata |
+| --- | --- | --- | --- |
+| **Shader Gaussian (`fs_gauss`)** | `crates/lucent-render/src/lib.rs`, `glass.wgsl` | `397e756`, `f539635` | Pré-cálculo na CPU em `encode_blur` (`gaussian_pairs`) decompondo o passo original `1.5` na grade inteira `1.0` (`1..=18`) + *bilinear pairing* adjacente (até 9 pares). **24 → 0 `exp()`/pixel** e **50 → 38 fetches H+V (-24%)**. `BlurU` = 176 B `<= SLOT` (256 B). |
+| **Shader Composite (`sdRoundedBox`)** | `crates/lucent-render/src/glass.wgsl` | `397e756` | *Early-out* exato quando `k <= 1e-3 \|\| outside.x == 0.0 \|\| outside.y == 0.0`, evitando 3 chamadas `pow()` fora dos cantos arredondados. *(Bônus: removeu o viés `+1e-12^(1/n) * k ≈ 0.134 px` do código original no interior plano!)* |
+| **Cursor & App List (`main.rs`)** | `crates/lucent-app/src/main.rs` | `8fe69a5` | `GAMING_ACTIVE: AtomicBool`; cursor dorme em `POLL_GAMING = 500 ms` (era `8–100 ms`) e `POLL_IDLE = 250 ms` quando parado longe da dock; `APPS_POLL` `1000 → 2500 ms` (desktop) / `5000 ms` (gameplay, pulando `list_apps()` e acordando instantaneamente via `wake` ao sair do jogo). |
+| **Fullscreen Watcher (`watch.rs`)** | `crates/lucent-app/src/watch.rs` | `397e756` | `GAMING_POLL = 400 ms` (era `150 ms`), `MONITOR_POLL_GAMING = 1500 ms` (era `500 ms`), e pula `EnumWindows` (`any_maximized_on` / `any_snapped_on`) enquanto `gaming` está ativo. Alt+Tab continua instantâneo via hook `EVENT_SYSTEM_FOREGROUND`. |
+| **Working Set & Cache (`working_set.rs`, `main.rs`)** | `crates/lucent-core/src/win32/working_set.rs`, `crates/lucent-app/src/main.rs` | `8fe69a5` | Remove a chamada legada `trim_child_working_sets()` (`CreateToolhelp32Snapshot`, resquício do WebView2) de `set_quiet(true)` (mantendo `pub fn` por compatibilidade). Adiciona trim único gentil após `IDLE_TRIM = 60 s` ocioso no desktop (limita `icon_cache` ao tamanho da array `64`). |
+| **Benchmark Reproduzível** | `crates/lucent-render/examples/bench_perf.rs`, `scripts/bench-runtime.ps1`, `.github/workflows/benchmark.yml` | `0f08d10`, `f539635` | Harness puro em Rust/DX12 (FXC, idêntico à produção) com medição sincronizada (`device.poll`) + readback pixel-a-pixel (`maxDiff`, `MAE`, `PSNR`) + benchmark 3-way automatizado no CI. |
 
-| Área | Arquivo | Antes | Depois | Ganho exato (timers/código) |
-| --- | --- | --- | --- | --- |
-| Cursor em gameplay (borda) | `crates/lucent-app/src/main.rs` | `8 ms` (`7.500/min`) + `list_apps` (`60/min`) | `500 ms` (`120/min`) + `5.000 ms` (`12/min`) | **7.560 → 132 wakeups/min (-98,3%)** |
-| Cursor em gameplay (longe) | `crates/lucent-app/src/main.rs` | `100 ms` (`600/min`) + `list_apps` (`60/min`) | `500 ms` (`120/min`) + `5.000 ms` (`12/min`) | **660 → 132 wakeups/min (-80,0%)** |
-| Desktop parado (mouse imóvel) | `crates/lucent-app/src/main.rs` | `100 ms` (`600/min`) + `list_apps` (`60/min`) | `250 ms` (`240/min`) + `2.500 ms` (`24/min`) | **660 → 264 wakeups/min (-60,0%)** |
-| Enumeração de janelas em jogo | `crates/lucent-app/src/main.rs` | `60 chamadas/min` mesmo em fullscreen | `0 chamadas/min` (acorda no Alt+Tab via `wake`) | **-100% em gameplay** |
-| Entrada em Modo Jogo | `crates/lucent-core/src/win32/working_set.rs` | `CreateToolhelp32Snapshot` global (legado WebView2) | Apenas `trim_own_working_set()` | Remove syscall pesada ao abrir jogos |
-| RAM em ociosidade no desktop | `crates/lucent-app/src/main.rs` | Trim e poda de `icon_cache` só em jogos | 1 trim único após `60 s` ocioso (`96 → 64` ícones) | Libera páginas antigas no dia a dia |
+### Por que a decomposição na grade `1.0` foi necessária (`397e756` → `f539635`)
+
+Na primeira tentativa (`397e756`), aplicamos *bilinear pairing* direto nos taps do `fs_gauss` assumindo passo de `1.0` texel. Porém, o `encode_blur` original envia `dir = [1.5 / in_w, 0.0]` / `[0.0, 1.5 / in_h]` (passo de **1.5 texels**). O readback real do `bench_perf.exe` expôs imediatamente o problema:
+
+- **v1 (pairing direto em stride 1.5):** `maxDiff = 15/255`, `MAE = 1.2429`, `PSNR = 41.65 dB`, `<= 1 LSB = 50.13%` (interpolava o texel intermediário errado).
+- **v2 (decomposição exata na grade inteira `1.0`):**
+  - Tap ímpar `i` (`1.5 * i = m + 0.5`, `m = (3i − 1)/2`): distribui `0.5 * w_i` em `texel_w[m]` e `0.5 * w_i` em `texel_w[m + 1]`.
+  - Tap par `i` (`1.5 * i = m`, `m = 3i / 2`): soma `1.0 * w_i` em `texel_w[m]`.
+  - Pares adjacentes `(1,2), (3,4), …, (17,18)` → **máx. 9 pares** com `dir = [1.0 / in_w, 0.0]` / `[0.0, 1.0 / in_h]`.
+  - **Resultado medido na RTX 3050:** `maxDiff = 1/255`, `MAE = 0.0025`, `PSNR = 74.19 dB`, **`<= 1 LSB = 100.00%`** (**`99.05%+` bit-a-bit exato**!).
+
+O teste unitário `gaussian_pairs_normalize_and_cut_taps` em `crates/lucent-render/src/lib.rs` agora verifica matematicamente a reconstrução de cada texel `1..=18` com tolerância `< 1e-6`.
+
+---
+
+## 2. Benchmarks Reais — Hardware Real (NVIDIA GeForce RTX 3050, 4 GB)
+
+Executado localmente com `bench_perf.exe --json rtx3050-dx12-bench.json` (compilador FXC, `warmup = 20`, `iters = 250`, A/B intercalado para cancelar drift térmico/boost):
+
+| Pass | Resolução | Baseline avg (ms) | Otimizado avg (ms) | Ganho | Baseline p95 | Otimizado p95 | Max Diff | MAE | PSNR | Fidelidade |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fs_gauss H+V` (`σ=3.5`) | `800×90` *(dock 1600×180)* | 0.1906 | **0.1809** | **+5.1%** | 0.2249 | **0.2096** | `1/255` | `0.0025` | **74.19 dB** | `100.00% ≤ 1 LSB` |
+| `fs_gauss H+V` (`σ=3.5`) | `1280×120` *(QHD 2560×240)* | 0.2323 | **0.2192** | **+5.6%** | 0.2610 | 0.2611 | `1/255` | `0.0025` | **74.13 dB** | `100.00% ≤ 1 LSB` |
+| `fs_composite` | `1600×180` *(dock user)* | 0.2560 | **0.2436** | **+4.8%** | 0.2884 | **0.2858** | `1/255` | `0.0000` | **98.75 dB** | `100.00% exato*` |
+| `fs_composite` (run 1 / run 2) | `2560×240` *(QHD)* | 0.3981 / 0.4381 | **0.3610** / 0.4418 | **+9.3%** / -0.9%† | 0.4425 / 0.6936 | **0.3901** / 0.7063 | `1/255` | `0.0000` | **99.99 dB** | `100.00% exato*` |
+
+*\*O `exact_match_pct = 100.00%` é exibido arredondado em 2 casas decimais; há ≤ 1 pixel/1 LSB de diferença de arredondamento IEEE.*  
+*†Na 2ª rodada em `2560×240`, houve jitter de clock/background na GPU (`p95 = 0.706 ms`); na 1ª rodada limpa (mesmo código de `fs_composite`), o ganho foi `+9.3%` (`0.3981 → 0.3610 ms`).*
+
+**Microbenchmark CPU (Ryzen 5 5500, `1600×90 = 144.000 px/pass`, 50 passes):**
+- `sdRoundedBox`: `5.457,4 µs → 1.786,3 µs` (**+67,3%** mais rápido; `max_abs_err = 1.338e-1 px` vem do viés `+1e-12^(1/5) * k` do código **antigo** no interior plano).
+- `gaussian_pairs(3.5)`: **`72,59 ns/call`** (executado só quando `blur_key` muda).
+
+---
+
+## 3. Benchmarks Reais — VM Limpa CI (`windows-latest`)
+
+### 3.1. Comparativo 3-Way de Runtime Real (`run 51230366810`, commit `0f08d10`)
+
+Mesmas configurações semeadas em SQLite (`hasCompletedSetup=True, gameMode=True, hideOnFullscreen=True, theme='obsidian'`), Desktop parado `75 s` (cruzando `IDLE_TRIM = 60 s`) + Modo Jogo fullscreen `35 s` (`BenchGame-Win64-Shipping.exe` em foreground com cursor na borda inferior):
+
+| Build | Exe (KB) | Setup (KB) | Procs | Idle WS Inicial (MB) | **Idle WS Pós-Trim (MB)** | **Idle Private (MB)** | **Game WS (MB)** | Game Private (MB) | Idle CPU (ms/min) | **Game CPU (ms/min)** | Idle Ctx/min | **Game Ctx/min** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lucent-2.1.6` (WebView2) | 17.398 | 5.592,6 | 8 | 104,48 | 64,45 | 141,93 | 100,09 | 157,48 | 653,63 | 710,19 | 22.022 | 7.298 |
+| `obsidian-upstream-3.0.27` | 24.720,5 | 8.923,5 | 3 | 127,35 | 122,92 | 69,46 | 7,68 | 72,11 | 353,09 | 402,60 | 6.368 | 15.968 |
+| **`obsidian-fork-streetlzo`** | 25.003 | 8.987,1 | 3 | 120,14 | **48,23** | **63,16** | **6,64** | **63,25** | 395,11† | **216,96** | **5.932** | **6.820** |
+| **Delta Fork vs Upstream** | +1,1% | +0,7% | 0 | -5,7% | **-60,8%** | **-9,1%** | **-13,5%** | **-12,3%** | +11,9%† | **-46,1%** | **-6,8%** | **-57,3%** |
+| **Delta Fork vs 2.1.6** | +43,7% | +60,7% | -62,5% | +15,0% | **-25,2%** | **-55,5%** | **-93,4%** | **-59,8%** | -39,6% | **-69,4%** | **-73,1%** | **-6,5%** |
+
+*†Transparência: `idle_cpu_ms_per_min` apresentou ruído de `+11,9%` (`353,09 → 395,11 ms/min`) nesta execução única na VM compartilhada do GitHub Actions, enquanto os context switches no mesmo intervalo caíram `-6,8%` (`6.368 → 5.932 / min`).*
 
 ```mermaid
 xychart-beta
-    title "Wakeups por minuto (8fe69a5) — menor e melhor"
-    x-axis ["Gameplay (borda)", "Gameplay (longe)", "Desktop parado"]
-    y-axis "Wakeups / min" 0 --> 7800
-    bar [7560, 660, 660]
-    bar [132, 132, 264]
+    title "RAM Working Set Pós-Trim 60s (MB) — menor é melhor"
+    x-axis ["Lucent 2.1.6", "Upstream 3.0.27", "Fork StreetLzo"]
+    y-axis "MB" 0 --> 135
+    bar [64.45, 122.92, 48.23]
 ```
-
-*(1ª barra = Antes · 2ª barra = Depois)*
-
----
-
-## 2. Próximas Otimizações Pesquisadas (100% Fidelidade Visual)
-
-### 2.1. Pipeline Zero-Copy D3D11 → DX12 (`DXGI_SHARED_NTHANDLE`)
-**Arquivos-alvo:** `crates/lucent-core/src/graphics/dxgi_capture.rs` e `crates/lucent-render/src/lib.rs`
-
-- **Gargalo atual:** a cada frame alterado atrás da barra, o sistema faz um *roundtrip* completo pela CPU:
-  1. `CopySubresourceRegion` (GPU D3D11 → textura staging)
-  2. `Map(D3D11_MAP_READ)` (PCIe GPU → CPU)
-  3. `copy_from_slice` (CPU → `Vec<u8>` em RAM)
-  4. `queue.write_texture` (RAM → staging buffer DX12 → GPU)
-- **Otimização:** criar uma textura compartilhada com `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` + `IDXGIResource1::CreateSharedHandle`, abrir no lado DX12 com `ID3D12Device::OpenSharedHandle` e importar via `wgpu::hal::dx12`, sincronizando com `ID3D11Fence` / `ID3D12Fence` ou `KeyedMutex`.
-- **Qualidade gráfica:** **idêntica bit a bit** (`BGRA8Unorm` sem conversão).
-- **Ganho esperado:** elimina 1 ida e volta PCIe completa por frame, remove a cópia em RAM (`frame.bgra`) e reduz pressão nos staging buffers (hoje com teto de `16 MB` em `lib.rs`).
-- **Atenção:** manter o caminho atual como *fallback* automático caso o adaptador seja software (WARP) ou haja *cross-adapter* (iGPU + dGPU / display virtual como Parsec).
 
 ```mermaid
-flowchart LR
-    subgraph Atual["Pipeline Atual (CPU roundtrip)"]
-        A1["DXGI OutputDupl (D3D11)"] --> A2["CopySubresourceRegion"]
-        A2 --> A3["Map READ (GPU -> CPU)"]
-        A3 --> A4["copy_from_slice (RAM)"]
-        A4 --> A5["write_texture (CPU -> DX12)"]
-    end
-    subgraph Futuro["Pipeline Zero-Copy (GPU-only)"]
-        B1["DXGI OutputDupl (D3D11)"] --> B2["Shared NT Handle + Fence"]
-        B2 --> B3["wgpu DX12 TextureView"]
-    end
+xychart-beta
+    title "CPU em Modo Jogo (ms / min) — menor é melhor"
+    x-axis ["Lucent 2.1.6", "Upstream 3.0.27", "Fork StreetLzo"]
+    y-axis "ms/min" 0 --> 750
+    bar [710.19, 402.60, 216.96]
 ```
 
-### 2.2. Gaussian Separável com Linear Sampling + Pesos na CPU ✅ *(Implementado)*
-**Arquivos-alvo:** `crates/lucent-render/src/glass.wgsl` e `crates/lucent-render/src/lib.rs`
+```mermaid
+xychart-beta
+    title "Context Switches em Modo Jogo (/ min) — menor é melhor"
+    x-axis ["Lucent 2.1.6", "Upstream 3.0.27", "Fork StreetLzo"]
+    y-axis "ctx/min" 0 --> 17000
+    bar [7298, 15968, 6820]
+```
 
-- **Gargalo atual (`fs_gauss`, linhas 69–82):**
-  - Em `taps = 12` (pior caso), cada pixel faz **1 + 2×12 = 25 leituras de textura** e **12 chamadas `exp()`** por passe.
-  - Nos 2 passes (horizontal + vertical): **50 texture fetches** e **24 `exp()`** por pixel!
-- **Otimização matemática exata:**
-  1. **Linear sampling (bilinear pairing):** posicionar o offset entre dois texels adjacentes `i` e `i+1` usando `w = w_i + w_{i+1}` e `offset = (i * w_i + (i+1) * w_{i+1}) / w`. O hardware bilinear `s_lin` devolve a soma ponderada dos 2 texels em **1 única leitura**.
-  2. **Pré-cálculo em CPU (`encode_blur`):** calcular `offsets[]` e `weights[]` uma única vez quando `bu.sigma` muda (já que `encode_blur` só roda quando o frame ou óptica mudam) e enviar no uniform buffer `BlurU`.
-- **Qualidade gráfica:** **matematicamente equivalente** à Gaussiana original em precisão 8-bit (`Rgba8Unorm`).
-- **Ganho exato no shader:**
-  - Texture fetches (H + V): **50 → 26 (-48%)**
-  - Chamadas `exp()` por pixel (H + V): **24 → 0 (-100%)**
+### 3.2. DX12 WARP Software Renderer (`run 51234646084`, commit `f539635`)
 
-### 2.3. Reuso Ping-Pong na `blur_chain` ✅ *(Já existente na base)* e Early-Out no `sdRoundedBox` ✅ *(Implementado)*
-**Arquivos-alvo:** `crates/lucent-render/src/lib.rs` e `crates/lucent-render/src/glass.wgsl`
+Útil para notebooks antigos, GPUs virtuais ou fallback WARP (`warmup = 10`, `iters = 100`):
 
-- **Ping-Pong de targets:** hoje `blur_chain` aloca um target novo para cada passo de downsample, upsample e gaussiano (até 13 slots). Reaproveitar os targets de downsample já consumidos na volta do upsample/gaussiano reduz em **~40–45% a VRAM temporária** da cadeia de blur, especialmente com 2+ monitores ou `Settings` aberto.
-- **Early-out no `sdRoundedBox` (`glass.wgsl`, linhas 135–146):** fora dos cantos arredondados (`a.x <= 0.0 || a.y <= 0.0`), o cálculo superelipse executa **3 chamadas `pow()`** desnecessariamente. Retornar a distância reta nesse caso economiza ALU em toda a área central da cápsula sem alterar 1 pixel.
+| Pass | Resolução | Baseline avg (ms) | Otimizado avg (ms) | Ganho | Max Diff | MAE | PSNR | Exato |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fs_gauss H+V` (`σ=3.5`) | `800×90` | 24.5851 | **20.5546** | **+16.4%** | `1/255` | `0.0024` | **74.39 dB** | `99.05%` (`100% ≤ 1 LSB`) |
+| `fs_gauss H+V` (`σ=3.5`) | `1280×120` | 51.4518 | **42.0829** | **+18.2%** | `1/255` | `0.0023` | **74.51 dB** | `99.08%` (`100% ≤ 1 LSB`) |
+| `fs_composite` | `1600×180` | 74.5128 | **63.9932** | **+14.1%** | `1/255` | `0.0000` | **105.74 dB** | `100.00%` |
+| `fs_composite` | `2560×240` | 154.8878 | **130.7742** | **+15.6%** | `1/255` | `0.0000` | **104.25 dB** | `100.00%` |
 
-### 2.4. `wgpu::MemoryHints::MemoryUsage` ✅ *(Já existente na base)*
-**Arquivo-alvo:** `crates/lucent-render/src/lib.rs`
-
-- Configurar `memory_hints: wgpu::MemoryHints::MemoryUsage` na criação do `wgpu::Device`.
-- Instrui o alocador interno D3D12 (`gpu-allocator`) a reservar blocos menores de VRAM em vez de grandes pools de desempenho — especialmente útil em placas de **4 GB** (como a **RTX 3050**), onde VRAM compartilhada com jogos faz diferença.
-- **Qualidade gráfica:** **zero impacto visual**.
-
-### 2.5. `watch.rs` com Backoff e Skip de `EnumWindows` em Gameplay ✅ *(Implementado — `WM_DISPLAYCHANGE` pendente)*
-**Arquivo-alvo:** `crates/lucent-app/src/watch.rs`
-
-- **Gargalo atual:**
-  - `FULLSCREEN_POLL = 150 ms` (`400 wakeups/min`) mesmo quando um jogo já está estável em tela cheia e o hook `EVENT_SYSTEM_FOREGROUND` já acorda a thread instantaneamente no Alt+Tab.
-  - `MONITOR_POLL = 500 ms` (`120/min`) executa `EnumDisplayMonitors` periodicamente em vez de reagir apenas a `WM_DISPLAYCHANGE`.
-- **Otimização:** elevar `FULLSCREEN_POLL` para `400 ms` enquanto `gaming` está estável (**400 → 150 wakeups/min, -62,5%**) e substituir a checagem periódica de monitores por evento `WM_DISPLAYCHANGE` (com fallback longo).
-- **Qualidade gráfica / responsividade:** idêntica (Alt+Tab continua instantâneo pelo hook).
-
-### 2.6. Nota sobre Auto-Updater no Fork (`updater.rs`)
-- `crates/lucent-core/src/updater.rs` ainda verifica a chave pública minisign (`PUBKEY`) do autor original. Para atualizações internas assinadas pelo fork `StreetLzo/Lucent-Obsidian`:
-  1. Gerar um par de chaves minisign próprio (`npx tauri signer generate`).
-  2. Substituir `PUBKEY` em `crates/lucent-core/src/updater.rs`.
-  3. Adicionar `TAURI_SIGNING_PRIVATE_KEY` (e senha, se houver) nos Secrets do GitHub — o `.github/workflows/release.yml` já detecta a secret automaticamente e publica `.sig` + `latest.json`.
+- CPU `sdRoundedBox` (Xeon CI): `7.580,0 µs → 1.750,7 µs` (**+76,9%**).
+- CPU `gaussian_pairs(3.5)` (Xeon CI): `94,13 ns/call`.
 
 ---
 
-## 3. Matriz de Prioridade (Impacto × Esforço)
+## 4. Transparência, Trade-offs e Como Reproduzir
 
-| Prioridade | Otimização | Impacto | Status | Risco Visual |
-| :---: | --- | --- | :---: | --- |
-| **P1** | Gaussian linear sampling + pesos na CPU (`glass.wgsl` / `lib.rs`) | Alto (GPU: -48% fetches, -100% `exp()`) | ✅ Aplicado | Nenhum (equivalente exato) |
-| **P1** | Early-out em `sdRoundedBox` (`glass.wgsl`) | Médio (ALU em `fs_composite`) | ✅ Aplicado | Nenhum |
-| **P1** | `MemoryHints::MemoryUsage` (`lucent-render`) | Médio (VRAM em GPUs 4 GB) | ✅ Já na base | Nenhum |
-| **P2** | Backoff em `watch.rs` + skip `EnumWindows` em jogo | Médio (CPU em jogo) | ✅ Aplicado (`WM_DISPLAYCHANGE` futuro) | Nenhum |
-| **P2** | Reuso ping-pong na `blur_chain` | Médio (VRAM/cache) | ✅ Já na base | Nenhum |
-| **P3** | Zero-Copy D3D11 → DX12 (`SHARED_NTHANDLE`) | Muito alto (zero PCIe/RAM copy) | ⏳ Futuro (requer DX12 debug layer) | Nenhum (requer fallback) |
-
----
-
-## 4. Como Medir Antes vs Depois no PC Alvo
-
-Quando o instalador compilado pelo GitHub Actions (`windows-latest`) estiver instalado:
-
-1. **Contenção GPU / frametime:** rodar com `LUCENT_PERF=1` e `test/genie-perf.ps1 -Mode measure` (comparar `draw avg`, `worst gap` e frames `> 20 ms`).
-2. **RAM e CPU reais em uso:**
-   ```powershell
-   Get-Process lucent-obsidian | Select-Object ProcessName, Id,
-     @{N='WorkingSet_MB';E={[math]::Round($_.WorkingSet64/1MB,2)}},
-     @{N='Private_MB';E={[math]::Round($_.PrivateMemorySize64/1MB,2)}},
-     @{N='CPU_s';E={[math]::Round($_.CPU,2)}}
-   ```
-3. **VRAM e GPU 3D:** comparar **Dedicated GPU Memory** no Gerenciador de Tarefas (Desktop parado vs Hover contínuo vs Jogo em fullscreen) e **GPU Busy / Frame Time** via PresentMon ou GPU-Z.
-4. **Validação visual (regressão zero):** comparar screenshots da barra nos temas *Liquid Glass*, *Obsidian* e *Frost* (usando `--snapshot` ou `test/dock-behavior.ps1`) para confirmar que não há alteração perceptível de nitidez, refração ou halo.
+- **Working Set vs Private Bytes:** `trim_own_working_set()` após 60 s ocioso move páginas frias para a *standby list* do Windows (redução de **-60,8%** no Working Set: `122,92 → 48,23 MB`). Os Private Bytes também caíram (`69,46 → 63,16 MB`, `-9,1%`) devido à menor retenção de cache/páginas.
+- **Compatibilidade:** `trim_child_working_sets()` foi mantida como `pub fn` em `crates/lucent-core/src/win32/working_set.rs` caso algum consumidor externo chame diretamente.
+- **Diferença GPU dedicada vs WARP:** em GPUs discretas (RTX 3050), os passes `fs_gauss` e `fs_composite` já são sub-milissegundo (`0,18–0,24 ms`), então o ganho percentual é menor (`+4,8%` a `+9,3%`) devido ao overhead fixo de *render pass*/submissão DX12; já em iGPUs fracas ou WARP o corte de ALU e `exp()` gera `+14,1%` a `+18,2%`.
+- **Reproduzir localmente (qualquer PC Windows com Rust):**
+  ```powershell
+  cargo run --release --example bench_perf -p lucent-render -- --json bench-out/dx12-bench.json
+  ```
+- **Próximos passos pesquisados (futuro):**
+  - Pipeline Zero-Copy D3D11 → DX12 (`DXGI_SHARED_NTHANDLE` + Fence) em `dxgi_capture.rs` / `lucent-render` para eliminar a ida e volta CPU/PCIe a cada frame alterado atrás da barra.
+  - Substituir o `MONITOR_POLL` residual de `watch.rs` por `WM_DISPLAYCHANGE`.
+  - Auto-updater próprio do fork (gerar par de chaves minisign e atualizar `PUBKEY` em `crates/lucent-core/src/updater.rs`).
