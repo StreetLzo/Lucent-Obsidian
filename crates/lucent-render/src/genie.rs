@@ -2,28 +2,9 @@
 //! short-lived DirectComposition overlay window. The app owns the window and the timing (lucent-core's genie thread
 //! paces frames on `DwmFlush`); this module only turns rows into pixels, on the docks' shared device.
 
-use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::Gpu;
-
-/// Opt-in frame timing (LUCENT_PERF=1): the app's perf log, same file, so one run reads as one story.
-fn perf(line: &str) {
-    if std::env::var_os("LUCENT_PERF").is_none() {
-        return;
-    }
-    static F: OnceLock<Option<std::fs::File>> = OnceLock::new();
-    let f = F.get_or_init(|| {
-        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("lucent-obsidian");
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")).ok()
-    });
-    use std::io::Write;
-    if let Some(f) = f {
-        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let _ = writeln!(&*f, "{at} {line}");
-    }
-}
 
 /// Tier the environment picked for the overlay swapchain (tests on a real machine: 1 / 2 frames in flight).
 fn frame_latency() -> u32 {
@@ -259,7 +240,7 @@ impl GenieSurface {
         if wait {
             let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         }
-        perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
+        crate::perf(&format!("genie gpu acquire={submitted:.2}ms submit={:.2}ms present={:.2}ms wait={}", before_present - submitted, presented - before_present, wait));
         true
     }
 }

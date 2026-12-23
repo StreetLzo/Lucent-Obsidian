@@ -205,6 +205,47 @@ fn blur_chain<T: Clone>(levels: u32, mut allocate: impl FnMut(u32) -> T) -> Vec<
     passes
 }
 
+/// Opt-in timing log (`LUCENT_PERF=1`): appends to `%APPDATA%\lucent-obsidian\perf.log`.
+pub(crate) fn perf(line: &str) {
+    if std::env::var_os("LUCENT_PERF").is_none() {
+        return;
+    }
+    static F: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+    let f = F.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("lucent-obsidian");
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::OpenOptions::new().create(true).append(true).open(dir.join("perf.log")).ok()
+    });
+    use std::io::Write;
+    if let Some(f) = f {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let _ = writeln!(&*f, "{at} {line}");
+    }
+}
+
+fn draw_cache_path() -> Option<std::path::PathBuf> {
+    Some(std::path::PathBuf::from(std::env::var_os("APPDATA")?).join("lucent-obsidian").join("gpu_draw_ok.txt"))
+}
+
+fn adapter_sig(info: &wgpu::AdapterInfo) -> String {
+    format!("{:x}:{:x}:{}:{}", info.vendor, info.device, info.driver, info.driver_info)
+}
+
+fn draw_check_cached(info: &wgpu::AdapterInfo) -> bool {
+    draw_cache_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| s.trim() == adapter_sig(info))
+}
+
+fn save_draw_check(info: &wgpu::AdapterInfo) {
+    if let Some(path) = draw_cache_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, adapter_sig(info));
+    }
+}
+
 pub struct GlassRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -212,13 +253,9 @@ pub struct GlassRenderer {
     config: wgpu::SurfaceConfiguration,
     /// Horizontal scale the compositor gives the picture (1 but on a stretched screen).
     narrow: f32,
-    sampler: wgpu::Sampler,
-    blur_layout: wgpu::BindGroupLayout,
-    comp_layout: wgpu::BindGroupLayout,
-    down: wgpu::RenderPipeline,
-    up: wgpu::RenderPipeline,
-    gauss: wgpu::RenderPipeline,
-    comp: wgpu::RenderPipeline,
+    shared: GlassShared,
+    /// Bound when `frost.pure >= 0.999` (`Body::Pure`): skips creating/encoding the blur chain.
+    pure_comp_group: wgpu::BindGroup,
     comp_uniforms: wgpu::Buffer,
     /// Raw capture (BGRA), reused until the captured region changes size.
     source: Option<Target>,
@@ -311,16 +348,61 @@ pub fn gpu_choice() -> GpuChoice {
     }
 }
 
-/// Immutable glass pipelines and layouts shared by every window on the same device and surface format.
 #[derive(Clone)]
-struct GlassShared {
-    sampler: wgpu::Sampler,
-    blur_layout: wgpu::BindGroupLayout,
-    comp_layout: wgpu::BindGroupLayout,
+struct BlurPipelines {
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
     gauss: wgpu::RenderPipeline,
+}
+
+/// Immutable glass pipelines and layouts shared by every window on the same device and surface format.
+/// Only `fs_composite` compiles eagerly; blur passes (`fs_down`, `fs_up`, `fs_gauss`) compile lazily in
+/// parallel the first time a live-glass bar or frosted card renders.
+#[derive(Clone)]
+struct GlassShared {
+    shader: wgpu::ShaderModule,
+    sampler: wgpu::Sampler,
+    blur_layout: wgpu::BindGroupLayout,
+    comp_layout: wgpu::BindGroupLayout,
     comp: wgpu::RenderPipeline,
+    dummy_view: wgpu::TextureView,
+    blur: std::sync::Arc<std::sync::OnceLock<BlurPipelines>>,
+}
+
+fn make_glass_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+    entry: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[Some(layout)],
+        ..Default::default()
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl GlassShared {
@@ -369,41 +451,33 @@ impl GlassShared {
             label: Some("composite"),
             entries: &[tex_entry(0), tex_entry(1), sampler_entry(2), uniform_entry(3, true)],
         });
-        let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[Some(layout)],
-                ..Default::default()
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-                    compilation_options: Default::default(),
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let chain_format = wgpu::TextureFormat::Rgba8Unorm;
-        let down = pipeline(&blur_layout, "fs_down", chain_format, None);
-        let up = pipeline(&blur_layout, "fs_up", chain_format, None);
-        let gauss = pipeline(&blur_layout, "fs_gauss", chain_format, None);
         // Premultiplied: a card's shadow falls on the capsule under it.
-        let comp = pipeline(&comp_layout, "fs_composite", format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
-        Self { sampler, blur_layout, comp_layout, down, up, gauss, comp }
+        let comp = make_glass_pipeline(device, &shader, &comp_layout, "fs_composite", format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        let dummy = target(device, 1, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING, "pure dummy");
+        Self {
+            shader,
+            sampler,
+            blur_layout,
+            comp_layout,
+            comp,
+            dummy_view: dummy.view,
+            blur: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    fn blur(&self, device: &wgpu::Device) -> &BlurPipelines {
+        self.blur.get_or_init(|| {
+            let started = std::time::Instant::now();
+            let chain_format = wgpu::TextureFormat::Rgba8Unorm;
+            let (down, up, gauss) = std::thread::scope(|s| {
+                let down = s.spawn(|| make_glass_pipeline(device, &self.shader, &self.blur_layout, "fs_down", chain_format, None));
+                let up = s.spawn(|| make_glass_pipeline(device, &self.shader, &self.blur_layout, "fs_up", chain_format, None));
+                let gauss = make_glass_pipeline(device, &self.shader, &self.blur_layout, "fs_gauss", chain_format, None);
+                (down.join().expect("fs_down"), up.join().expect("fs_up"), gauss)
+            });
+            perf(&format!("blur_pipelines compiled in {:.1}ms", started.elapsed().as_secs_f32() * 1e3));
+            BlurPipelines { down, up, gauss }
+        })
     }
 }
 
@@ -454,6 +528,7 @@ impl Gpu {
     /// The GPU for `surface` (from `instance()`): `scanout`, the PCI (vendor, device) of the GPU driving the window's
     /// monitor, when that adapter can present to it, else the low-power default.
     pub fn new(instance: &wgpu::Instance, surface: &wgpu::Surface<'static>, scanout: Option<(u32, u32)>) -> Result<Gpu, String> {
+        let t_enum = std::time::Instant::now();
         // shortcut: two identical cards match the first one; match the LUID if that ever matters.
         let all: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12)).into_iter().filter(|a| a.is_surface_supported(surface)).collect();
         // Tried in order: the GPU scanning out this monitor, the low-power default, every other GPU, and last Windows'
@@ -475,17 +550,22 @@ impl Gpu {
         let avoided = (gpu_choice() == GpuChoice::Auto && DESKTOP_PC.load(std::sync::atomic::Ordering::Relaxed) && all.iter().any(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu))
             .then(|| all.iter().find(|a| is_amd_igpu(a)).map(|a| (a.get_info().vendor, a.get_info().device)))
             .flatten();
+        let mut scanout_matched = false;
         if let Some((vendor, device)) = scanout {
             if let Some(a) = all.iter().find(|a| (a.get_info().vendor, a.get_info().device) == (vendor, device)) {
                 push(a.clone(), &mut candidates);
+                scanout_matched = true;
             }
         }
-        if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(surface),
-            ..Default::default()
-        })) {
-            push(a, &mut candidates);
+        let hw_count = all.iter().filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu).count();
+        if !(scanout_matched && hw_count <= 1) {
+            if let Ok(a) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(surface),
+                ..Default::default()
+            })) {
+                push(a, &mut candidates);
+            }
         }
         let (soft, hard): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
         hard.into_iter().chain(soft).for_each(|a| push(a, &mut candidates));
@@ -494,6 +574,7 @@ impl Gpu {
                 push(a, &mut candidates);
             }
         }
+        let enum_ms = t_enum.elapsed().as_secs_f32() * 1e3;
         // Settings › Avancé › « GPU »: a forced processor is tried first. The scan-out match, the rest of the cards and
         // Windows' software renderer stay behind it as fallbacks, so a driver that refuses the chosen card still gives
         // a bar (a forced iGPU must never leave the docks without a device).
@@ -516,36 +597,72 @@ impl Gpu {
         let mut errors = Vec::new();
         let mut found = None;
         let mut blank = None;
+        let (mut dev_ms, mut shaders_ms, mut draws_ms, mut cached_hit) = (0.0f32, 0.0f32, 0.0f32, false);
         'adapters: for adapter in candidates {
             // DX12 sizes its shader-visible view heap from max_non_sampler_bindings (default 1 000 000 descriptors,
             // tens of MB of committed memory); the docks bind a few dozen each. Some drivers refuse that reduced
             // set: the adapter's own limits are tried next.
             let reduced = wgpu::Limits { max_non_sampler_bindings: 4096, ..wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()) };
             for limits in [reduced, adapter.limits()] {
+                let t_dev = std::time::Instant::now();
                 match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("lucent"), required_limits: limits, memory_hints: wgpu::MemoryHints::MemoryUsage, ..Default::default() })) {
                     Ok((device, queue)) => {
+                        dev_ms = t_dev.elapsed().as_secs_f32() * 1e3;
                         watch_errors(&device);
-                        let ui = ui::Shared::new(&device, wgpu::TextureFormat::Bgra8Unorm);
-                        let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+                        let info = adapter.get_info();
+                        let software = info.device_type == wgpu::DeviceType::Cpu;
+                        let bgra = wgpu::TextureFormat::Bgra8Unorm;
+                        let cached_ok = !software && draw_check_cached(&info);
+                        cached_hit = cached_ok;
+                        if cached_ok {
+                            let t_sh = std::time::Instant::now();
+                            let (ui, glass, tc) = std::thread::scope(|s| {
+                                let ui = s.spawn(|| ui::Shared::new(&device, bgra));
+                                let glass = s.spawn(|| GlassShared::new(&device, bgra));
+                                let tc = glyphon::Cache::new(&device);
+                                tc.prewarm(&device, bgra);
+                                (ui.join().expect("ui::Shared"), glass.join().expect("GlassShared"), tc)
+                            });
+                            shaders_ms = t_sh.elapsed().as_secs_f32() * 1e3;
+                            found = Some((adapter, device, queue, ui, Some((glass, tc))));
+                            break 'adapters;
+                        }
+                        let t_sh = std::time::Instant::now();
+                        let ui = ui::Shared::new(&device, bgra);
+                        let ui_sh_ms = t_sh.elapsed().as_secs_f32() * 1e3;
                         // Some old cards take every command and draw nothing: a bar with no icon on it, or no bar at all
                         // (#133, #141). Tried on one rectangle, off screen; kept only if nothing else draws either.
-                        if !software && ui::draws(&device, &queue, &ui) == Some(false) {
-                            let line = format!("{}: accepts Direct3D 12 and draws nothing", adapter.get_info().name);
+                        let t_draw = std::time::Instant::now();
+                        let draw_ok = if !software { ui::draws(&device, &queue, &ui) } else { None };
+                        draws_ms = t_draw.elapsed().as_secs_f32() * 1e3;
+                        if draw_ok == Some(false) {
+                            let line = format!("{}: accepts Direct3D 12 and draws nothing", info.name);
                             if let Some(log) = ERROR_LOG.get() {
                                 log(&format!("lucent-obsidian: {line}"));
                             }
                             errors.push(line);
-                            blank.get_or_insert((adapter, device, queue, ui));
+                            blank.get_or_insert((adapter, device, queue, ui, None));
                             continue 'adapters;
                         }
-                        found = Some((adapter, device, queue, ui));
+                        if draw_ok == Some(true) {
+                            save_draw_check(&info);
+                        }
+                        let t_sh2 = std::time::Instant::now();
+                        let (glass, tc) = std::thread::scope(|s| {
+                            let glass = s.spawn(|| GlassShared::new(&device, bgra));
+                            let tc = glyphon::Cache::new(&device);
+                            tc.prewarm(&device, bgra);
+                            (glass.join().expect("GlassShared"), tc)
+                        });
+                        shaders_ms = ui_sh_ms + t_sh2.elapsed().as_secs_f32() * 1e3;
+                        found = Some((adapter, device, queue, ui, Some((glass, tc))));
                         break 'adapters;
                     }
                     Err(e) => errors.push(format!("{}: {e}", adapter.get_info().name)),
                 }
             }
         }
-        let Some((adapter, device, queue, ui)) = found.or(blank) else {
+        let Some((adapter, device, queue, ui, prebuilt)) = found.or(blank) else {
             return Err(if errors.is_empty() { "no DX12 adapter can draw on this screen".into() } else { format!("request_device: {}", errors.join("; ")) });
         };
         if !errors.is_empty() {
@@ -553,9 +670,18 @@ impl Gpu {
         }
         let info = adapter.get_info();
         let is_software = info.device_type == wgpu::DeviceType::Cpu;
-        let text_cache = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (glass_cache, text_cache) = match prebuilt {
+            Some((glass, tc)) => (
+                std::sync::Arc::new([std::sync::OnceLock::from(glass), std::sync::OnceLock::new()]),
+                std::sync::Arc::new(std::sync::OnceLock::from(tc)),
+            ),
+            None => (
+                std::sync::Arc::new([std::sync::OnceLock::new(), std::sync::OnceLock::new()]),
+                std::sync::Arc::new(std::sync::OnceLock::new()),
+            ),
+        };
         let ui_cache = std::sync::Arc::new([std::sync::OnceLock::from(ui), std::sync::OnceLock::new()]);
-        let glass_cache = std::sync::Arc::new([std::sync::OnceLock::new(), std::sync::OnceLock::new()]);
+        perf(&format!("gpu_new: enum={enum_ms:.1}ms dev={dev_ms:.1}ms shaders={shaders_ms:.1}ms draws={draws_ms:.1}ms cached={cached_hit}"));
         Ok(Gpu { text_cache, ui_cache, glass_cache, instance: instance.clone(), ids: (info.vendor, info.device), choice, avoided, adapter, device, queue, is_software })
     }
 
@@ -632,11 +758,13 @@ impl GlassRenderer {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        let t_cfg = std::time::Instant::now();
         surface.configure(&device, &config);
+        let cfg_ms = t_cfg.elapsed().as_secs_f32() * 1e3;
 
+        let t_glass = std::time::Instant::now();
         let slot = usize::from(format == wgpu::TextureFormat::Rgba8Unorm);
-        let GlassShared { sampler, blur_layout, comp_layout, down, up, gauss, comp } =
-            gpu.glass_cache[slot].get_or_init(|| GlassShared::new(&device, format)).clone();
+        let shared = gpu.glass_cache[slot].get_or_init(|| GlassShared::new(&device, format)).clone();
         let blurs = std::array::from_fn(|_| Blur {
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("blur uniforms"),
@@ -656,10 +784,35 @@ impl GlassRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shared = gpu.ui_cache[slot].get_or_init(|| ui::Shared::new(&device, format));
-        let ui = ui::UiPipeline::new(&device, &queue, shared);
+        let pure_comp_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite pure"),
+            layout: &shared.comp_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&shared.dummy_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shared.dummy_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shared.sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &comp_uniforms,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64),
+                    }),
+                },
+            ],
+        });
+        let glass_ms = t_glass.elapsed().as_secs_f32() * 1e3;
+
+        let t_ui = std::time::Instant::now();
+        let ui_shared = gpu.ui_cache[slot].get_or_init(|| ui::Shared::new(&device, format));
+        let ui = ui::UiPipeline::new(&device, &queue, ui_shared);
+        let ui_ms = t_ui.elapsed().as_secs_f32() * 1e3;
+
+        let t_text = std::time::Instant::now();
         let text_cache = gpu.text_cache();
         let text = Text::with_cache(&device, &queue, format, locale, &text_cache);
+        let text_ms = t_text.elapsed().as_secs_f32() * 1e3;
+        perf(&format!("renderer_new: cfg={cfg_ms:.1}ms glass={glass_ms:.1}ms ui={ui_ms:.1}ms text={text_ms:.1}ms"));
         Ok(GlassRenderer {
             ui,
             text_cache,
@@ -669,13 +822,8 @@ impl GlassRenderer {
             surface,
             config,
             narrow: 1.0,
-            sampler,
-            blur_layout,
-            comp_layout,
-            down,
-            up,
-            gauss,
-            comp,
+            shared,
+            pure_comp_group,
             comp_uniforms,
             source: None,
             blurs,
@@ -821,10 +969,10 @@ impl GlassRenderer {
             .map(|view| {
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("blur pass"),
-                    layout: &self.blur_layout,
+                    layout: &self.shared.blur_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.shared.sampler) },
                         wgpu::BindGroupEntry {
                             binding: 2,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &blur.uniforms, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<BlurU>() as u64) }),
@@ -837,11 +985,11 @@ impl GlassRenderer {
         let sharp = &blur.chain[0].view;
         blur.comp_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite"),
-            layout: &self.comp_layout,
+            layout: &self.shared.comp_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(blurred) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sharp) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.shared.sampler) },
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.comp_uniforms, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<CompU>() as u64) }),
@@ -889,14 +1037,15 @@ impl GlassRenderer {
             slots[at..at + std::mem::size_of::<BlurU>()].copy_from_slice(bytemuck::bytes_of(&u));
         }
         self.queue.write_buffer(&blur.uniforms, 0, &slots[..passes * SLOT as usize]);
+        let blur_pipes = self.shared.blur(&self.device);
         let levels = levels as usize;
         for k in 0..passes {
             let pipeline = if k < levels {
-                &self.down
+                &blur_pipes.down
             } else if k < 2 * levels - 1 {
-                &self.up
+                &blur_pipes.up
             } else {
-                &self.gauss
+                &blur_pipes.gauss
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blur"),
@@ -975,7 +1124,12 @@ impl GlassRenderer {
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("glass") });
-        self.encode_blur(0, &mut encoder, &glass.look.frost);
+        let pure_glass = glass.look.frost.pure >= 0.999;
+        if !pure_glass {
+            self.encode_blur(0, &mut encoder, &glass.look.frost);
+        } else if self.blurs[0].levels != 0 {
+            self.blurs[0].clear();
+        }
         let cards = &cards[..cards.len().min(MAX_GLASS - 1)];
         match cards.first() {
             Some(c) => self.encode_blur(1, &mut encoder, &c.look.frost),
@@ -1008,10 +1162,11 @@ impl GlassRenderer {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.comp);
+            pass.set_pipeline(&self.shared.comp);
             for (i, [x, y, w, h]) in views.into_iter().enumerate() {
                 pass.set_viewport(x, y, w, h, 0.0, 1.0);
-                pass.set_bind_group(0, self.blurs[i.min(1)].comp_group.as_ref(), &[(i as u64 * SLOT) as u32]);
+                let bg = if i == 0 && pure_glass { Some(&self.pure_comp_group) } else { self.blurs[i.min(1)].comp_group.as_ref() };
+                pass.set_bind_group(0, bg, &[(i as u64 * SLOT) as u32]);
                 pass.draw(0..3, 0..1);
             }
             pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);

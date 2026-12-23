@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, FULLSCREEN_DWELL, ForegroundInfo, FullscreenHold, MAXIMIZED_DWELL, SHELL_CLASSES, StaleHold, at_reveal_edge,
-    d3d_fullscreen, foreground_info, in_edge_gap, near_any, should_hide_for,
+    d3d_fullscreen, foreground_info, in_edge_gap, near_any, near_edge, should_hide_for,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -155,10 +155,181 @@ impl Watch {
 
 pub fn start<E: From<Event> + Send + 'static + std::fmt::Debug>(proxy: EventLoopProxy<E>) -> Watch {
     let (poke, rx) = mpsc::channel();
-    let watch = Watch { state: Arc::new(Mutex::new(State::default())), poke };
+    let watch = Watch { state: Arc::new(Mutex::new(State::default())), poke: poke.clone() };
     let state = watch.state.clone();
-    let _ = std::thread::Builder::new().name("lucent-watch".into()).spawn(move || run(state, rx, proxy));
+    let _ = std::thread::Builder::new().name("lucent-watch".into()).spawn(move || run(state, rx, poke, proxy));
     watch
+}
+
+/// Zero-polling Raw Input (`WM_INPUT` + `RIDEV_INPUTSINK`) edge wakeup on a message-only window.
+/// Registered ONLY while at least one dock is auto-hidden/leaving and we are not in game mode.
+mod edge_sensor {
+    use super::*;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_INPUT, WNDCLASSW,
+    };
+    use windows::core::w;
+
+    const WM_SYNC_RAW: u32 = WM_APP + 1;
+
+    struct Shared {
+        edges: Mutex<Vec<(RECT, (i32, i32), DockEdge)>>,
+        poke: Sender<()>,
+        active: AtomicBool,
+        last_near_poke: Mutex<Option<Instant>>,
+    }
+
+    static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+    pub struct EdgeSensor {
+        hwnd: isize,
+        shared: Option<Arc<Shared>>,
+    }
+
+    impl EdgeSensor {
+        pub fn start(poke: Sender<()>) -> Self {
+            let shared = SHARED.get_or_init(|| {
+                Arc::new(Shared {
+                    edges: Mutex::new(Vec::new()),
+                    poke,
+                    active: AtomicBool::new(false),
+                    last_near_poke: Mutex::new(None),
+                })
+            }).clone();
+            let (tx, rx) = mpsc::sync_channel::<isize>(1);
+            let spawned = std::thread::Builder::new().name("lucent-edge-input".into()).spawn(move || {
+                let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+                let class = w!("LucentEdgeInput");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: class,
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = RegisterClassW(&wc);
+                }
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        Default::default(),
+                        class,
+                        w!(""),
+                        Default::default(),
+                        0, 0, 0, 0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        Some(hinst.into()),
+                        None,
+                    )
+                };
+                let Ok(hwnd) = hwnd else {
+                    let _ = tx.send(0);
+                    return;
+                };
+                let _ = tx.send(hwnd.0 as isize);
+                let mut msg = MSG::default();
+                unsafe {
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                let _ = set_registered(hwnd, false);
+            });
+            let hwnd = if spawned.is_ok() { rx.recv().unwrap_or(0) } else { 0 };
+            EdgeSensor { hwnd, shared: (hwnd != 0).then_some(shared) }
+        }
+
+        pub fn set_edges(&self, edges: Vec<(RECT, (i32, i32), DockEdge)>) {
+            if let Some(s) = &self.shared {
+                *s.edges.lock() = edges;
+            }
+        }
+
+        pub fn set_active(&self, active: bool) {
+            let Some(s) = &self.shared else { return };
+            if s.active.swap(active, Ordering::Relaxed) != active && self.hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_SYNC_RAW, WPARAM(usize::from(active)), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    impl Drop for EdgeSensor {
+        fn drop(&mut self) {
+            if self.hwnd != 0 {
+                self.set_active(false);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                self.hwnd = 0;
+            }
+        }
+    }
+
+    fn set_registered(hwnd: HWND, on: bool) -> bool {
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x02,
+            dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+            hwndTarget: if on { hwnd } else { HWND::default() },
+        };
+        unsafe { RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32) }.is_ok()
+    }
+
+    unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_SYNC_RAW => {
+                let on = wparam.0 != 0;
+                let ok = set_registered(hwnd, on);
+                lucent_core::perf::log(&format!("edge_sensor raw_input={on} ok={ok}"));
+                LRESULT(0)
+            }
+            WM_INPUT => {
+                if let Some(s) = SHARED.get() {
+                    if s.active.load(Ordering::Relaxed) {
+                        if let Some((x, y)) = crate::overlay::cursor() {
+                            let pt = POINT { x, y };
+                            let (mut at_edge, mut is_near) = (false, false);
+                            for &(mon, span, edge) in s.edges.lock().iter() {
+                                if at_reveal_edge(pt, mon, span, edge) {
+                                    at_edge = true;
+                                    break;
+                                }
+                                if near_edge(pt, mon, edge, NEAR_PX) {
+                                    is_near = true;
+                                }
+                            }
+                            if at_edge {
+                                *s.last_near_poke.lock() = Some(Instant::now());
+                                let _ = s.poke.send(());
+                            } else if is_near {
+                                let now = Instant::now();
+                                let mut last = s.last_near_poke.lock();
+                                if last.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(8)) {
+                                    *last = Some(now);
+                                    let _ = s.poke.send(());
+                                }
+                            }
+                        }
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -386,8 +557,9 @@ fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
 }
 
-fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, proxy: EventLoopProxy<E>) {
+fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, poke_tx: Sender<()>, proxy: EventLoopProxy<E>) {
     let send = |e: Event| proxy.send_event(e.into()).is_ok();
+    let sensor = edge_sensor::EdgeSensor::start(poke_tx);
     let (mut generation, mut per): (u64, Vec<PerDock>) = (u64::MAX, Vec::new());
     let mut monitors = monitor_rects();
     let mut last_tick = Instant::now();
@@ -399,6 +571,13 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
             if s.generation != generation {
                 generation = s.generation;
                 reconcile_docks(&mut per, &s.docks);
+                let def_edge = s.edge.unwrap_or(DockEdge::Bottom);
+                let edges = s.docks.iter().map(|d| {
+                    let e = d.edge.unwrap_or(def_edge);
+                    let span = if e.vertical() { (d.window.top, d.window.bottom) } else { (d.window.left, d.window.right) };
+                    (d.monitor, span, e)
+                }).collect();
+                sensor.set_edges(edges);
             }
             for (d, st) in s.docks.iter_mut().zip(per.iter_mut()) {
                 if std::mem::take(&mut d.revealed) {
@@ -594,6 +773,8 @@ fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receive
                 return;
             }
         }
+        let sensor_wanted = (auto_hide || desktop_only) && !was_gaming && per.iter().any(|p| p.auto.is_hidden() || p.auto.is_leaving());
+        sensor.set_active(sensor_wanted);
         let wait = if fast { AUTO_HIDE_POLL } else if was_gaming { GAMING_POLL } else if !auto_hide && !desktop_only { FULLSCREEN_POLL } else { AUTO_HIDE_IDLE_POLL };
         match poke.recv_timeout(wait) {
             Err(RecvTimeoutError::Disconnected) => return,

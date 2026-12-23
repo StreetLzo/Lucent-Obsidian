@@ -284,84 +284,88 @@ fn fs_composite(v: VsOut) -> @location(0) vec4f {
         return op * vec4f(musicGlow(d) * amb, shade);
     }
 
-    let dxc = p.x - cursorX();
-    let prox = u_hoverActive() * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
-    let puv = (p + hp) / pill_size;
-
-    // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
-    let s = clamp(-d / (26.0 * dpr * (1.0 + 0.5 * dropW)), 0.0, 1.0);
-    let h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
-    let rimF = 1.0 - h;
-    let bend = pw(rimF, 1.85);
-
-    // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
-    var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
-    let dropC = (cu.blob.xy + hp) / pill_size;
-    uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
-
-    // Liquid lens under the cursor: radial magnification toward the droplet centre.
-    let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
-    let toC = uv - lensCenter;
-    let lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
-    uv = lensCenter + toC * (1.0 - lens);
-
-    // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
-    let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
-    let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
-    let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
-    let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
-    var col: vec3f;
-    col.r = mix(frost(uv + disp).r, clearTex(uv + disp).r, sharpMix);
-    col.g = mix(frost(uv).g, clearTex(uv).g, sharpMix);
-    col.b = mix(frost(uv - disp).b, clearTex(uv - disp).b, sharpMix);
-
-    // Vibrancy: luminance-preserving saturation boost.
-    let luma = dot(col, vec3f(0.2126, 0.7152, 0.0722));
-    col = max(mix(vec3f(luma), col, u_vibrancy()), vec3f(0.0));
-
-    // Adaptive veil from the scene luminance, then a faint white lift.
-    let veil = clamp(0.26 * cu.tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum()) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
-    col = mix(col, cu.tint.rgb, veil);
-    col = mix(col, vec3f(1.0), 0.02 + 0.2 * cu.tint.a);
-
-    // Chosen glass tint sweeping left -> right across the palette.
-    let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
-    col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill());
-
-    // Soft inner ambient shadow, heavier along the bottom.
-    let innerSh = smoothstep(-16.0 * dpr, 0.0, d);
-    col *= 1.0 - 0.07 * innerSh * innerSh * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
-
-    let hl = mix(vec3f(1.0), amb, 0.62 * u_ambientMix());
-    col += amb * pw(rimF, 2.0) * 0.14 * u_ambientMix();
-
     let top = smoothstep(0.0, 0.95, n.y);
-    let bottom = smoothstep(0.25, 0.9, -n.y);
-    // Layer 1: crisp 1px Fresnel edge, brightest on top.
-    let fresnel = smoothstep(-1.0 * dpr, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * dpr, d));
-    col = mix(col, hl, min(fresnel * max(u_rim(), dropW) * (0.18 + 0.34 * top + 0.12 * bottom) * (1.0 + 1.6 * dropW), 1.0));
-    // Definition line just inside the rim, only over bright desktops.
-    let defLine = smoothstep(-2.4 * dpr, -1.6 * dpr, d) * (1.0 - smoothstep(-1.2 * dpr, -0.8 * dpr, d));
-    col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum()) * step(0.001, u_rim());
-    // Layer 2: thick-glass top lip lit from above.
-    col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim());
-    // Polished sheen over the upper glass.
-    col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim());
-    // Caustic along the bottom inside edge.
-    col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim());
-    // Specular glint gliding along the warped rim with the cursor.
-    let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
-    let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
-    let glint = u_hoverActive() * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
-    let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
-    col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
+    var col: vec3f;
+    if (cu.body.w >= 0.999) {
+        col = cu.body.rgb;
+    } else {
+        let dxc = p.x - cursorX();
+        let prox = u_hoverActive() * exp(-0.5 * dxc * dxc / (sigma() * sigma()));
+        let puv = (p + hp) / pill_size;
 
-    // Music tint over the whole glass.
-    col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());
-    col = mix(col, cu.amb1.rgb, ambLayer(puv, 0.52, 0.30) * u_ambientMix());
-    col = mix(col, cu.amb0.rgb, ambLayer(puv, 0.10, 0.40) * u_ambientMix());
+        // Curved meniscus: glass height rises from 0 at the rim to 1 on the flat, 26px in.
+        let s = clamp(-d / (26.0 * dpr * (1.0 + 0.5 * dropW)), 0.0, 1.0);
+        let h = sqrt(max(0.0, 1.0 - (1.0 - s) * (1.0 - s)));
+        let rimF = 1.0 - h;
+        let bend = pw(rimF, 1.85);
 
-    col = mix(col, cu.body.rgb, cu.body.w);
+        // Rays through the tilted rim bend inward, so the rim shows the desktop further inside.
+        var uv = puv - n * bend * max(u_refract(), 14.0 * dpr * dropW) * (1.0 + 0.35 * prox + 0.5 * dropW) / pill_size;
+        let dropC = (cu.blob.xy + hp) / pill_size;
+        uv = dropC + (uv - dropC) * (1.0 - 0.07 * dropW * h);
+
+        // Liquid lens under the cursor: radial magnification toward the droplet centre.
+        let lensCenter = vec2f((u_hoverX() - cu.pad.x) / pill_size.x, 0.5);
+        let toC = uv - lensCenter;
+        let lens = 0.12 * prox * (1.0 - 0.5 * clamp(length(toC * vec2f(pill_size.x / pill_size.y, 1.0)) * 0.5, 0.0, 1.0));
+        uv = lensCenter + toC * (1.0 - lens);
+
+        // Prism rim: R and B pulled apart along the normal, outermost 3px bevel only, none under the droplet.
+        let bevel2 = smoothstep(-mix(3.0, 12.0, dropW) * dpr, 0.0, d);
+        let disp = n * mix(0.0018 * (1.0 - prox), 0.0035, dropW) * bevel2 * vec2f(1.0, pill_size.x / pill_size.y);
+        let centreSharp = 0.55 * (1.0 - smoothstep(0.4, 0.8, u_lum()));
+        let sharpMix = u_clarity() * mix(centreSharp, 1.0, pw(rimF, 0.8));
+        col.r = mix(frost(uv + disp).r, clearTex(uv + disp).r, sharpMix);
+        col.g = mix(frost(uv).g, clearTex(uv).g, sharpMix);
+        col.b = mix(frost(uv - disp).b, clearTex(uv - disp).b, sharpMix);
+
+        // Vibrancy: luminance-preserving saturation boost.
+        let luma = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+        col = max(mix(vec3f(luma), col, u_vibrancy()), vec3f(0.0));
+
+        // Adaptive veil from the scene luminance, then a faint white lift.
+        let veil = clamp(0.26 * cu.tint.a + 0.07 * smoothstep(0.35, 0.95, u_lum()) + 0.04 * smoothstep(0.55, 0.98, luma), 0.0, 0.9);
+        col = mix(col, cu.tint.rgb, veil);
+        col = mix(col, vec3f(1.0), 0.02 + 0.2 * cu.tint.a);
+
+        // Chosen glass tint sweeping left -> right across the palette.
+        let sweep = mix(mix(cu.amb0.rgb, cu.amb1.rgb, clamp(puv.x * 2.0, 0.0, 1.0)), cu.amb2.rgb, clamp(puv.x * 2.0 - 1.0, 0.0, 1.0));
+        col = mix(col, mix(col * sweep * 1.7, sweep, 0.5), 0.6 * u_tintFill());
+
+        // Soft inner ambient shadow, heavier along the bottom.
+        let innerSh = smoothstep(-16.0 * dpr, 0.0, d);
+        col *= 1.0 - 0.07 * innerSh * innerSh * (0.55 + 0.45 * clamp(-n.y, 0.0, 1.0));
+
+        let hl = mix(vec3f(1.0), amb, 0.62 * u_ambientMix());
+        col += amb * pw(rimF, 2.0) * 0.14 * u_ambientMix();
+
+        let bottom = smoothstep(0.25, 0.9, -n.y);
+        // Layer 1: crisp 1px Fresnel edge, brightest on top.
+        let fresnel = smoothstep(-1.0 * dpr, 0.0, d) * (1.0 - smoothstep(0.0, 0.6 * dpr, d));
+        col = mix(col, hl, min(fresnel * max(u_rim(), dropW) * (0.18 + 0.34 * top + 0.12 * bottom) * (1.0 + 1.6 * dropW), 1.0));
+        // Definition line just inside the rim, only over bright desktops.
+        let defLine = smoothstep(-2.4 * dpr, -1.6 * dpr, d) * (1.0 - smoothstep(-1.2 * dpr, -0.8 * dpr, d));
+        col *= 1.0 - defLine * 0.2 * smoothstep(0.45, 0.95, u_lum()) * step(0.001, u_rim());
+        // Layer 2: thick-glass top lip lit from above.
+        col = mix(col, hl, pw(rimF, 1.3) * top * (1.0 - fresnel) * 0.34 * u_rim());
+        // Polished sheen over the upper glass.
+        col = mix(col, hl, smoothstep(0.05, 1.0, p.y / hp.y) * (1.0 - fresnel) * 0.11 * u_rim());
+        // Caustic along the bottom inside edge.
+        col = mix(col, hl, pw(rimF, 1.6) * bottom * (1.0 - fresnel) * 0.14 * u_rim());
+        // Specular glint gliding along the warped rim with the cursor.
+        let centreSide = select(smoothstep(0.0, 0.95, -n.y), top, u_edgeDir() > 0.0);
+        let band = smoothstep(-5.0 * dpr, -0.5 * dpr, d) * (1.0 - smoothstep(-0.5 * dpr, 0.6 * dpr, d));
+        let glint = u_hoverActive() * exp(-dxc * dxc / (1.44 * sigma() * sigma())) * band;
+        let glintCol = mix(vec3f(1.0), amb, 0.55 * u_ambientMix());
+        col = mix(col, glintCol, glint * u_rim() * (0.38 * centreSide + 0.10));
+
+        // Music tint over the whole glass.
+        col = mix(col, cu.amb2.rgb, ambLayer(puv, 0.92, 0.34) * u_ambientMix());
+        col = mix(col, cu.amb1.rgb, ambLayer(puv, 0.52, 0.30) * u_ambientMix());
+        col = mix(col, cu.amb0.rgb, ambLayer(puv, 0.10, 0.40) * u_ambientMix());
+
+        col = mix(col, cu.body.rgb, cu.body.w);
+    }
     let alpha = 1.0 - smoothstep(-1.0 * dpr, 1.0 * dpr, d);
     if (cu.fx.y > 0.5) {
         // « Transparent »: no fill, a 1 px white hairline (brighter on the top lip) and the droplet still bends it.

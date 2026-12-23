@@ -196,6 +196,12 @@ impl Cache {
         })
     }
 
+    /// Pre-compile the text render pipeline for `format` (no multisampling, no depth) so
+    /// `TextRenderer::new` hits the cache immediately without running FXC on the UI thread.
+    pub fn prewarm(&self, device: &Device, format: TextureFormat) {
+        let _ = self.get_or_create_pipeline(device, format, MultisampleState::default(), None);
+    }
+
     pub(crate) fn get_or_create_pipeline(
         &self,
         device: &Device,

@@ -1430,8 +1430,9 @@ struct App {
     toasts: toast::Toasts,
     reset_toasts: toast::Toasts,
     toast_due: Option<Instant>,
-    /// The Alt+Tab switcher, built once the dock shows and kept hidden.
+    /// The Alt+Tab switcher, deferred briefly after startup so it stays off the critical path.
     switcher: Option<switcher::Switcher>,
+    switcher_due: Option<Instant>,
     /// When the Windows key last opened Start: a second press soon after shows All apps instead of closing it.
     win_opened: Option<Instant>,
     /// The widget picker while it is open.
@@ -2754,6 +2755,7 @@ impl App {
                             if bar.frame_size == (0, 0) {
                                 bar.upload_flat();
                             }
+                            lucent_core::perf::log("auto_hide reveal -> bar.show()");
                             bar.show();
                         }
                     }
@@ -5212,8 +5214,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.open_settings(event_loop, Some(tab));
                     }
                     self.sync_icon_rects();
-                    if i == 0 {
-                        self.prepare_switcher(event_loop);
+                    if i == 0 && self.settings.alt_tab && self.switcher.is_none() && self.switcher_due.is_none() {
+                        self.switcher_due = Some(Instant::now() + Duration::from_secs(3));
                     }
                 }
                 // Ongoing media animations need never settle; the first successful present is enough.
@@ -5581,8 +5583,12 @@ impl ApplicationHandler<UserEvent> for App {
             lucent_core::win32::working_set::trim_own_working_set();
         }
         let save = self.island.as_ref().and_then(|is| is.save_at);
+        if self.gaming.is_none() && self.switcher_due.is_some_and(|t| now >= t) {
+            self.switcher_due = None;
+            self.prepare_switcher(event_loop);
+        }
         let next = self.bars.iter().filter_map(|b| b.wake_at).chain(self.media_due).chain(self.anims.values().map(|a| a.2)).chain(self.floaters.iter().filter_map(|f| f.due)).chain(self.pinned.iter().flat_map(|p| [p.wake, p.save_at]).flatten()).chain(self.island_wake).chain(save).chain(self.toast_due).chain(self.prayer_due).chain(self.calendar_due).chain(self.picker.as_ref().and_then(|p| p.wake)).chain(self.settings_panel.as_ref().and_then(|p| p.wake)).chain(self.settings_save).chain(self.look_due.filter(|_| self.settings.auto_theme != "off" || self.settings.accent_windows)).chain(self.switcher.as_ref().and_then(|s| s.due)).min();
-        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.idle_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
+        let next = next.into_iter().chain(self.ambiance.due()).chain(self.ambient_cover_due).chain(self.switcher_due.filter(|_| self.gaming.is_none())).chain(self.idle_trim_due.filter(|_| self.gaming.is_none() && self.windows_open == 0)).min();
         // A card carried by hand is moved here, not by Windows: the loop has to come back for it even when nothing
         // else is due.
         let carrying = self.pinned.iter().any(|p| p.carry.is_some())
@@ -5949,6 +5955,7 @@ fn main() {
         reset_toasts: toast::Toasts::default(),
         toast_due: None,
         switcher: None,
+        switcher_due: None,
         win_opened: None,
         picker: None,
         settings_panel: None,
