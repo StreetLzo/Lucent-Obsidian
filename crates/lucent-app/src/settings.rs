@@ -52,13 +52,13 @@ const FLASH: Duration = Duration::from_millis(1400);
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 pub const SUPPORT_URL: &str = "https://ko-fi.com/ayoubyone";
-pub const ISSUES_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/issues/new";
+pub const ISSUES_URL: &str = "https://github.com/StreetLzo/Lucent-Obsidian/issues/new";
 pub const DISCORD_URL: &str = "https://discord.gg/y2U57CQ5CC";
-pub const GITHUB_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian";
+pub const GITHUB_URL: &str = "https://github.com/StreetLzo/Lucent-Obsidian";
 /// Discord's own app icon (its installer's app.ico), an icon key like the tab icons.
 pub const DISCORD_ICON: &str = "settings:discord";
-const CREDITS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/blob/main/CREDITS.md";
-const THANKS_URL: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian#thanks";
+const CREDITS_URL: &str = "https://github.com/StreetLzo/Lucent-Obsidian/blob/main/CREDITS.md";
+const THANKS_URL: &str = "https://github.com/StreetLzo/Lucent-Obsidian#thanks";
 /// GitHub users who reported bugs (the README's « Thanks » list).
 const BUG_REPORTERS: &[&str] = &["antocaffa", "Danat3", "danielc1304", "DejaVuDarren", "dxrksin", "F1nty-tech", "gethetheh", "IMMENSE-BUILDER", "Itsdawid14", "knmaomao", "Mete682", "mitoisgrowing", "ppholl", "SifouByte", "tideter", "TotallyNotSeif", "worldwide22", "xoteqh", "zoyadzaka"];
 
@@ -1720,7 +1720,7 @@ fn build() -> Table {
     b.row(K("settings.supportLabel"), Some("settings.supportHint"), Ctl::Actions(&[(Raw("Ko-fi"), Cmd::Url(SUPPORT_URL))]));
     // The server holds every wallpaper seen in the Lucent video.
     b.row(Label::Discord, None, Ctl::Actions(&[(Raw("discord.gg/y2U57CQ5CC"), Cmd::Url(DISCORD_URL))]));
-    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/Ayoub-Yone/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
+    b.row(Raw("GitHub"), None, Ctl::Actions(&[(Raw("github.com/StreetLzo/Lucent-Obsidian"), Cmd::Url(GITHUB_URL))]));
     b.row(K("settings.thanks"), None, Ctl::Info(|_| BUG_REPORTERS.join(" · "), Some((K("report.open"), Cmd::Url(THANKS_URL)))));
     b.row(Native(Text::Credits), None, Ctl::Info(|_| "Orchard Core · BSD 3-Clause".into(), Some((K("report.open"), Cmd::Url(CREDITS_URL)))));
     b.t

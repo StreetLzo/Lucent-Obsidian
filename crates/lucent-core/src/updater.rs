@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 /// The manifest: an asset of the latest GitHub release.
-pub const FEED: &str = "https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest/download/latest.json";
+pub const FEED: &str = "https://github.com/StreetLzo/Lucent-Obsidian/releases/latest/download/latest.json";
 /// `plugins.updater.pubkey` of src-tauri/tauri.conf.json (minisign key id A6F52293A5FCBBB1).
 pub const PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE2RjUyMjkzQTVGQ0JCQjEKUldTeHUveWxreUwxcG9sVElUNmU3dUwvL2x0UjU2bS94Z2xKNlQxOXpYL051Y1pjZUw1blZpNXcK";
 /// The manifest's platform entry.

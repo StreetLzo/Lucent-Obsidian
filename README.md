@@ -2,7 +2,7 @@
 
 A glass bar that replaces the Windows 10 and 11 taskbar (x64). It is the next version of [Lucent](https://github.com/Ayoub-Yone/Lucent), rewritten as one native Rust program: no WebView, no browser engine.
 
-### [Download Lucent Obsidian for Windows](https://github.com/Ayoub-Yone/Lucent-Obsidian/releases/latest)
+### [Download Lucent Obsidian for Windows](https://github.com/StreetLzo/Lucent-Obsidian/releases/latest)
 
 1. On that page, under **Assets**, click `LucentObsidian_<version>_x64-setup.exe`.
 2. Run it. If SmartScreen warns you (the app is not signed), click **More info**, then **Run anyway**.

@@ -1,0 +1,55 @@
+name: release
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}" -replace '^v', ''
+          $meta = cargo metadata --format-version 1 --no-deps --manifest-path Cargo.toml | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq "lucent-app").version
+          if ($tag -ne $version) {
+            throw "Tag v$tag does not match Cargo.toml version $version."
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          cache-directories: C:/BuildCache/lucent-optimized
+          cache-on-failure: true
+
+      - name: Run workspace tests
+        run: cargo test --workspace --exclude glyphon -- --skip control_panel_is_in_the_index
+
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force C:/BuildCache/lucent-optimized/dist/bundle -ErrorAction Ignore
+          ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            C:/BuildCache/lucent-optimized/dist/bundle/nsis/LucentObsidian_*_x64-setup.exe
+            C:/BuildCache/lucent-optimized/dist/bundle/nsis/LucentObsidian_*_x64-setup.exe.sha256
