@@ -246,6 +246,20 @@ fn save_draw_check(info: &wgpu::AdapterInfo) {
     }
 }
 
+/// Placed as the last field of `GlassRenderer` so Rust drops the swapchain, textures,
+/// UI arrays, and glyph atlas first, then drains DX12 deferred-destroy queues.
+struct DeviceReclaimOnDrop(wgpu::Device);
+
+impl Drop for DeviceReclaimOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(100)),
+        });
+        let _ = self.0.poll(wgpu::PollType::Poll);
+    }
+}
+
 pub struct GlassRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -268,6 +282,7 @@ pub struct GlassRenderer {
     ui: ui::UiPipeline,
     text_cache: glyphon::Cache,
     text: Text,
+    _reclaim: DeviceReclaimOnDrop,
 }
 
 /// A DX12 instance whose swapchains are made for a DirectComposition visual (`CreateSwapChainForComposition`):
@@ -817,6 +832,7 @@ impl GlassRenderer {
             ui,
             text_cache,
             text,
+            _reclaim: DeviceReclaimOnDrop(device.clone()),
             device,
             queue,
             surface,
