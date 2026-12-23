@@ -27,23 +27,37 @@ pub fn is_dedicated() -> bool {
     DEDICATED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Install the GPU genie renderer on a background thread so creating a dedicated DX12 device
+/// and compiling `genie.wgsl` never blocks the dock's first frame.
+pub fn install_async(gpu: Gpu) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("lucent-genie-init".into())
+        .spawn(move || install(&gpu))
+    {
+        eprintln!("lucent-obsidian: genie init thread: {err}");
+        install(&gpu);
+    }
+}
+
 /// Plug the GPU funnel into lucent-core's genie, preferring a dedicated DX12 device on `gpu`'s adapter
 /// so the dock keeps animating smoothly while a window minimizes or restores.
 pub fn install(gpu: &Gpu) {
+    let started = Instant::now();
     let (genie_gpu, dedicated) = match gpu.dedicated_for_genie() {
         Some(g) => (g, true),
         None => (gpu.clone(), false),
     };
     DEDICATED.store(dedicated, std::sync::atomic::Ordering::Relaxed);
     let i = genie_gpu.adapter.get_info();
+    let pipeline = Arc::new(GeniePipeline::new(&genie_gpu));
     lucent_core::perf::log(&format!(
-        "genie renderer installed on {} ({:?}, {:?}, {})",
+        "genie renderer installed on {} ({:?}, {:?}, {}) in {:.1} ms",
         i.name,
         i.device_type,
         i.backend,
-        if dedicated { "dedicated device" } else { "shared device" }
+        if dedicated { "dedicated device" } else { "shared device" },
+        started.elapsed().as_secs_f32() * 1e3
     ));
-    let pipeline = Arc::new(GeniePipeline::new(&genie_gpu));
     genie_funnel::set_renderer(Box::new(move |win, icon, snap| {
         let started = Instant::now();
         let funnel = GpuFunnel::new(&pipeline, win, icon, snap);

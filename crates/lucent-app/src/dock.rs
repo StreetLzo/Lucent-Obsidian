@@ -103,8 +103,10 @@ pub const SIDE_ACROSS: f32 = 760.0;
 /// The strip's window height behind a side bar (CSS px): room for any flyout above / below the strip, whatever the
 /// real window's width (popups land beside the column, ui/fold.rs).
 const SIDE_STRIP_ROOM: f32 = 2400.0;
-/// Auto-hide slide rate, 1/s (settles in about `SLIDE_OUT`, 300 ms).
-const SLIDE_RATE: f32 = 16.0;
+/// Auto-hide slide-out rate, 1/s (settles in about `SLIDE_OUT`, 300 ms).
+const SLIDE_OUT_RATE: f32 = 16.0;
+/// Auto-hide slide-in rate, 1/s (snappy ~115 ms reveal on edge touch).
+const SLIDE_IN_RATE: f32 = 26.0;
 const PREVIEW_RATE: f32 = 25.0;
 /// Layout glide rate, 1/s (positions, capsule width, fades).
 const LAYOUT_RATE: f32 = 20.0;
@@ -2003,7 +2005,8 @@ impl Dock {
             self.pill_w = self.layout.width;
         }
         moving |= approach(&mut self.pill_w, self.layout.width, k, 0.05);
-        moving |= approach(&mut self.slide, self.slide_target, 1.0 - (-dt * SLIDE_RATE).exp(), 0.002);
+        let slide_rate = if self.slide_target < 0.5 { SLIDE_IN_RATE } else { SLIDE_OUT_RATE };
+        moving |= approach(&mut self.slide, self.slide_target, 1.0 - (-dt * slide_rate).exp(), 0.002);
         let full = self.full_target();
         if first {
             self.full = full;

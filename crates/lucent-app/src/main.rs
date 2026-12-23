@@ -354,6 +354,8 @@ struct Shared {
     context_menu: AtomicBool,
     /// The dock has the keyboard (a focus-taking flyout): Escape reaches it as a key, the poll leaves it alone.
     keyboard: AtomicBool,
+    /// Slid away by auto-hide: cursor thread pokes the watcher immediately on entering the edge strip.
+    auto_hidden: AtomicBool,
     /// Cleared when the dock is dropped (monitor change): its cursor thread ends.
     gone: AtomicBool,
 }
@@ -429,12 +431,12 @@ fn modified_app_click(scale: f32) -> Option<dock::ModifiedAppClick> {
 /// menu is open, and only sends positions while near (plus the one that leaves). A resting cursor sends nothing.
 /// While a menu is open it also watches Escape and presses outside Lucent: the dock never takes the keyboard focus
 /// (WS_EX_NOACTIVATE), and a press on another window never reaches it.
-fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>) {
+fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: Arc<Shared>, watch: watch::Watch) {
     let _ = std::thread::Builder::new().name(format!("lucent-cursor-{index}")).spawn(move || {
         let mut last = (i32::MIN, i32::MIN);
         let mut last_raw = (i32::MIN, i32::MIN);
         let mut idle_ticks: u8 = 0;
-        let (mut was_near, mut was_down, mut was_esc) = (false, true, true);
+        let (mut was_near, mut was_in_window, mut was_down, mut was_esc) = (false, false, true, true);
         let own_pid = unsafe { GetCurrentProcessId() };
         let own = |h: isize| apps_enum::window_pid(HWND(h as *mut core::ffi::c_void)) == own_pid;
         let mut front = None::<isize>;
@@ -442,6 +444,7 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             let menu = shared.menu_open.load(Ordering::Relaxed);
             if !menu && GAMING_ACTIVE.load(Ordering::Relaxed) {
                 was_near = false;
+                was_in_window = false;
                 idle_ticks = 0;
                 std::thread::sleep(POLL_GAMING);
                 continue;
@@ -449,6 +452,13 @@ fn start_cursor_thread(index: usize, proxy: EventLoopProxy<UserEvent>, shared: A
             let p = overlay::cursor();
             let r = shared.window();
             let in_window = p.is_some_and(|p| r.right > r.left && p.0 >= r.left - NEAR_PX && p.0 < r.right + NEAR_PX && p.1 >= r.top - NEAR_PX && p.1 < r.bottom + NEAR_PX);
+            if shared.auto_hidden.load(Ordering::Relaxed) && in_window && (!was_in_window || p != Some(last)) {
+                if let Some(p) = p {
+                    last = p;
+                }
+                watch.poke();
+            }
+            was_in_window = in_window;
             // Watched over the whole window (as wide as the screen), told to the bar only near what it draws: no redraw for a
             // pointer working just above it. All of it before the first layout, and while something is dragged off the bar.
             let is_near = in_window && p.is_some_and(|p| {
@@ -1991,10 +2001,14 @@ impl App {
         let gpu = match self.gpus.iter().find(|g| g.serves(scanout, &surface)) {
             Some(g) => g.clone(),
             None => {
+                let gpu_started = Instant::now();
                 let g = Gpu::new(&instance, &surface, scanout)?;
                 let i = g.adapter.get_info();
                 diag::note_gpu(&i.name, &format!("{:?}", i.backend), &format!("{:?}", i.device_type), &i.driver, &i.driver_info);
-                lucent_core::perf::log(&format!("dock {label} on {} ({:?}) choice={:?} scanout={scanout:?}", i.name, i.device_type, g.choice));
+                lucent_core::perf::log(&format!(
+                    "dock {label} on {} ({:?}) choice={:?} scanout={scanout:?} gpu_init={:.1}ms",
+                    i.name, i.device_type, g.choice, gpu_started.elapsed().as_secs_f32() * 1e3
+                ));
                 self.gpus.push(g.clone());
                 g
             }
@@ -2013,10 +2027,12 @@ impl App {
         }
         if !self.genie_installed && !self.options.cpu_genie && !gpu.is_software {
             self.genie_installed = true;
-            genie_gpu::install(&gpu);
+            genie_gpu::install_async(gpu.clone());
         }
         let size = window.inner_size();
+        let renderer_started = Instant::now();
         let renderer = GlassRenderer::new(&gpu, surface, size.width, size.height, self.lang.code())?;
+        lucent_core::perf::log(&format!("dock {label} renderer_init={:.1}ms", renderer_started.elapsed().as_secs_f32() * 1e3));
         let shared = Arc::new(Shared::default());
         let mut bar = Bar {
             label,
@@ -2081,7 +2097,7 @@ impl App {
                 let _ = self.icons.send(key);
             }
         }
-        start_cursor_thread(index, self.proxy.clone(), bar.shared.clone());
+        start_cursor_thread(index, self.proxy.clone(), bar.shared.clone(), self.watch.clone());
         bar.layout(base);
         // Keep every new window hidden until the watcher checks its own monitor.
         // This also avoids a topmost flash on a game running on a secondary display.
@@ -2302,6 +2318,7 @@ impl App {
             // At once, not on the watcher's next poll: a slid-away bar comes back, a bar hidden behind a
             // fullscreen app shows over it until the menu closes (`peek`).
             bar.auto_hidden = false;
+            bar.shared.auto_hidden.store(false, Ordering::Relaxed);
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.show();
@@ -2347,6 +2364,7 @@ impl App {
             let Some(bar) = self.bars.get_mut(idx) else { return };
             bar.dock.toggle_search();
             bar.auto_hidden = false;
+            bar.shared.auto_hidden.store(false, Ordering::Relaxed);
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.show();
@@ -2719,13 +2737,18 @@ impl App {
             watch::Event::AutoHide(i, effect) => {
                 let Some(bar) = self.bars.get_mut(i) else { return };
                 match effect {
-                    AutoHideEffect::StartHide => bar.dock.set_hidden(true),
+                    AutoHideEffect::StartHide => {
+                        bar.shared.auto_hidden.store(true, Ordering::Relaxed);
+                        bar.dock.set_hidden(true);
+                    }
                     AutoHideEffect::FinishHide => {
                         bar.auto_hidden = true;
+                        bar.shared.auto_hidden.store(true, Ordering::Relaxed);
                         bar.hide();
                     }
                     AutoHideEffect::Reveal => {
                         bar.auto_hidden = false;
+                        bar.shared.auto_hidden.store(false, Ordering::Relaxed);
                         bar.dock.set_hidden(false);
                         if !bar.full {
                             if bar.frame_size == (0, 0) {
@@ -3578,6 +3601,7 @@ impl App {
             let bar = &mut self.bars[i];
             if bar.auto_hidden {
                 bar.auto_hidden = false;
+                bar.shared.auto_hidden.store(false, Ordering::Relaxed);
                 bar.dock.set_hidden(false);
                 bar.show();
             }
@@ -4007,6 +4031,7 @@ impl App {
                 if !new.auto_hide_dock && !new.desktop_only {
                     for bar in self.bars.iter_mut().filter(|b| b.auto_hidden) {
                         bar.auto_hidden = false;
+                        bar.shared.auto_hidden.store(false, Ordering::Relaxed);
                         bar.dock.set_hidden(false);
                         if !bar.full {
                             if bar.frame_size == (0, 0) {
@@ -5757,6 +5782,7 @@ fn main() {
         eprintln!("lucent-obsidian: already running");
         return;
     };
+    lucent_render::prewarm_fonts();
     // A start that never shows a bar must still leave a trace (#190: only the guardian's line was written).
     lucent_core::win32::exit_log(concat!("lucent-obsidian: started ", env!("CARGO_PKG_VERSION")));
     // WinGloss / WinGlass -> Lucent: copies the old data folder when %APPDATA%\lucent does not exist yet (Tauri parity,

@@ -166,6 +166,19 @@ fn font_db() -> (fontdb::Database, Option<String>) {
     DB.get_or_init(load_font_db).clone()
 }
 
+/// Preload the curated Windows font database on a background thread so disk I/O
+/// overlaps with DX12 initialization during startup.
+pub fn prewarm_fonts() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("lucent-fonts-prewarm".into())
+            .spawn(|| {
+                let _ = font_db();
+            });
+    });
+}
+
 /// Family name of the embedded Inter variable font.
 pub const INTER: &str = "Inter Variable";
 

@@ -272,7 +272,7 @@ pub const SLIDE_OUT: Duration = Duration::from_millis(300);
 // ---------------------------------------------------------------------------------------------
 
 /// Cursor poll cadence while auto-hide is on (reveal must feel instant at the edge).
-pub const AUTO_HIDE_POLL: Duration = Duration::from_millis(35);
+pub const AUTO_HIDE_POLL: Duration = Duration::from_millis(16);
 /// Auto-hide poll while the cursor is far from the dock and its edge (`POLL_NEAR_PX`).
 pub const AUTO_HIDE_IDLE_POLL: Duration = Duration::from_millis(100);
 /// How long the cursor must stay away before the dock slides out.
