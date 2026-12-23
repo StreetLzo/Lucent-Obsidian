@@ -92,9 +92,47 @@ pub struct GlassDraw {
 struct BlurU {
     halfpixel: [f32; 2],
     offset: f32,
-    sigma: f32,
+    center_w: f32,
     dir: [f32; 2],
-    _pad: [f32; 2],
+    pairs: u32,
+    _pad: u32,
+    /// Paired linear-sampled Gaussian taps: `[offset_in_dir_steps, normalized_weight, 0, 0]`.
+    taps: [[f32; 4]; 6],
+}
+
+/// Precompute bilinear-paired separable Gaussian offsets and normalized weights on the CPU.
+/// Pairing adjacent taps cuts texture fetches nearly in half and removes all per-pixel `exp()` calls.
+fn gaussian_pairs(sigma: f32) -> (f32, u32, [[f32; 4]; 6]) {
+    let sigma = sigma.max(0.5);
+    let k = -0.5 / (sigma * sigma);
+    let taps = (3.5 * sigma).ceil().clamp(1.0, 12.0) as usize;
+    let mut weights = [0.0f32; 12];
+    let mut wsum = 1.0f32;
+    for (i, w) in weights.iter_mut().take(taps).enumerate() {
+        let x = (i + 1) as f32;
+        *w = (k * x * x).exp();
+        wsum += 2.0 * *w;
+    }
+    let mut out = [[0.0f32; 4]; 6];
+    let mut pairs = 0usize;
+    let mut i = 0usize;
+    while i < taps {
+        let a = (i + 1) as f32;
+        let wa = weights[i];
+        if i + 1 < taps {
+            let b = (i + 2) as f32;
+            let wb = weights[i + 1];
+            let wp = wa + wb;
+            let offset = (a * wa + b * wb) / wp;
+            out[pairs] = [offset, wp / wsum, 0.0, 0.0];
+            i += 2;
+        } else {
+            out[pairs] = [a, wa / wsum, 0.0, 0.0];
+            i += 1;
+        }
+        pairs += 1;
+    }
+    (1.0 / wsum, pairs as u32, out)
 }
 
 #[repr(C)]
@@ -722,6 +760,7 @@ impl GlassRenderer {
         let blur = &self.blurs[b];
         let source = self.source.as_ref().expect("source texture");
         let passes = blur.chain.len();
+        let (center_w, pair_count, tap_pairs) = gaussian_pairs(frost.gauss);
         let mut slots = [0u8; (SLOT * MAX_PASSES) as usize];
         for k in 0..passes {
             let (in_w, in_h) = if k == 0 { (source.w, source.h) } else { (blur.chain[k - 1].w, blur.chain[k - 1].h) };
@@ -730,7 +769,7 @@ impl GlassRenderer {
             let u = BlurU {
                 halfpixel: [0.5 / in_w as f32, 0.5 / in_h as f32],
                 offset: frost.offset,
-                sigma: frost.gauss.max(0.5),
+                center_w,
                 dir: if !gauss {
                     [0.0, 0.0]
                 } else if horizontal {
@@ -738,7 +777,9 @@ impl GlassRenderer {
                 } else {
                     [0.0, 1.5 / in_h as f32]
                 },
-                _pad: [0.0; 2],
+                pairs: pair_count,
+                _pad: 0,
+                taps: tap_pairs,
             };
             let at = k * SLOT as usize;
             slots[at..at + std::mem::size_of::<BlurU>()].copy_from_slice(bytemuck::bytes_of(&u));
@@ -957,5 +998,18 @@ mod tests {
         });
         assert_eq!(span("BlurU"), Some(std::mem::size_of::<super::BlurU>()));
         assert_eq!(span("CompU"), Some(std::mem::size_of::<super::CompU>()));
+    }
+
+    #[test]
+    fn gaussian_pairs_normalize_and_cut_taps() {
+        for sigma in [0.4f32, 0.5, 1.04, 2.5, 6.5] {
+            let (center_w, pairs, taps) = super::gaussian_pairs(sigma);
+            assert!((1..=6).contains(&pairs), "sigma={sigma} pairs={pairs}");
+            let total = center_w + 2.0 * taps[..pairs as usize].iter().map(|t| t[1]).sum::<f32>();
+            assert!((total - 1.0).abs() < 1e-5, "sigma={sigma} total={total}");
+            for pair in taps[..pairs as usize].windows(2) {
+                assert!(pair[0][0] < pair[1][0], "sigma={sigma} offsets not increasing: {pair:?}");
+            }
+        }
     }
 }

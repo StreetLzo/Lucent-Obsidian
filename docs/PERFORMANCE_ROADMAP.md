@@ -61,7 +61,7 @@ flowchart LR
     end
 ```
 
-### 2.2. Gaussian Separável com Linear Sampling + Pesos na CPU
+### 2.2. Gaussian Separável com Linear Sampling + Pesos na CPU ✅ *(Implementado)*
 **Arquivos-alvo:** `crates/lucent-render/src/glass.wgsl` e `crates/lucent-render/src/lib.rs`
 
 - **Gargalo atual (`fs_gauss`, linhas 69–82):**
@@ -75,20 +75,20 @@ flowchart LR
   - Texture fetches (H + V): **50 → 26 (-48%)**
   - Chamadas `exp()` por pixel (H + V): **24 → 0 (-100%)**
 
-### 2.3. Reuso Ping-Pong na `blur_chain` e Early-Out no `sdRoundedBox`
+### 2.3. Reuso Ping-Pong na `blur_chain` ✅ *(Já existente na base)* e Early-Out no `sdRoundedBox` ✅ *(Implementado)*
 **Arquivos-alvo:** `crates/lucent-render/src/lib.rs` e `crates/lucent-render/src/glass.wgsl`
 
 - **Ping-Pong de targets:** hoje `blur_chain` aloca um target novo para cada passo de downsample, upsample e gaussiano (até 13 slots). Reaproveitar os targets de downsample já consumidos na volta do upsample/gaussiano reduz em **~40–45% a VRAM temporária** da cadeia de blur, especialmente com 2+ monitores ou `Settings` aberto.
 - **Early-out no `sdRoundedBox` (`glass.wgsl`, linhas 135–146):** fora dos cantos arredondados (`a.x <= 0.0 || a.y <= 0.0`), o cálculo superelipse executa **3 chamadas `pow()`** desnecessariamente. Retornar a distância reta nesse caso economiza ALU em toda a área central da cápsula sem alterar 1 pixel.
 
-### 2.4. `wgpu::MemoryHints::MemoryUsage`
+### 2.4. `wgpu::MemoryHints::MemoryUsage` ✅ *(Já existente na base)*
 **Arquivo-alvo:** `crates/lucent-render/src/lib.rs`
 
 - Configurar `memory_hints: wgpu::MemoryHints::MemoryUsage` na criação do `wgpu::Device`.
 - Instrui o alocador interno D3D12 (`gpu-allocator`) a reservar blocos menores de VRAM em vez de grandes pools de desempenho — especialmente útil em placas de **4 GB** (como a **RTX 3050**), onde VRAM compartilhada com jogos faz diferença.
 - **Qualidade gráfica:** **zero impacto visual**.
 
-### 2.5. `watch.rs` Orientado a Eventos + Backoff em Gameplay
+### 2.5. `watch.rs` com Backoff e Skip de `EnumWindows` em Gameplay ✅ *(Implementado — `WM_DISPLAYCHANGE` pendente)*
 **Arquivo-alvo:** `crates/lucent-app/src/watch.rs`
 
 - **Gargalo atual:**
@@ -107,14 +107,14 @@ flowchart LR
 
 ## 3. Matriz de Prioridade (Impacto × Esforço)
 
-| Prioridade | Otimização | Impacto | Esforço | Risco Visual |
-| :---: | --- | --- | --- | --- |
-| **P1** | Gaussian linear sampling + pesos na CPU (`glass.wgsl`) | Alto (GPU: -48% fetches, -100% `exp()`) | Baixo | Nenhum (equivalente exato) |
-| **P1** | Early-out em `sdRoundedBox` (`glass.wgsl`) | Médio (ALU em `fs_composite`) | Muito baixo | Nenhum |
-| **P1** | `MemoryHints::MemoryUsage` (`lucent-render`) | Médio (VRAM em GPUs 4 GB) | Muito baixo | Nenhum |
-| **P2** | Backoff em `watch.rs` + `WM_DISPLAYCHANGE` | Médio (CPU idle/jogo) | Baixo | Nenhum |
-| **P2** | Ping-pong de texturas na `blur_chain` | Médio (VRAM/cache) | Médio | Nenhum |
-| **P3** | Zero-Copy D3D11 → DX12 (`SHARED_NTHANDLE`) | Muito alto (zero PCIe/RAM copy) | Alto | Nenhum (requer fallback) |
+| Prioridade | Otimização | Impacto | Status | Risco Visual |
+| :---: | --- | --- | :---: | --- |
+| **P1** | Gaussian linear sampling + pesos na CPU (`glass.wgsl` / `lib.rs`) | Alto (GPU: -48% fetches, -100% `exp()`) | ✅ Aplicado | Nenhum (equivalente exato) |
+| **P1** | Early-out em `sdRoundedBox` (`glass.wgsl`) | Médio (ALU em `fs_composite`) | ✅ Aplicado | Nenhum |
+| **P1** | `MemoryHints::MemoryUsage` (`lucent-render`) | Médio (VRAM em GPUs 4 GB) | ✅ Já na base | Nenhum |
+| **P2** | Backoff em `watch.rs` + skip `EnumWindows` em jogo | Médio (CPU em jogo) | ✅ Aplicado (`WM_DISPLAYCHANGE` futuro) | Nenhum |
+| **P2** | Reuso ping-pong na `blur_chain` | Médio (VRAM/cache) | ✅ Já na base | Nenhum |
+| **P3** | Zero-Copy D3D11 → DX12 (`SHARED_NTHANDLE`) | Muito alto (zero PCIe/RAM copy) | ⏳ Futuro (requer DX12 debug layer) | Nenhum (requer fallback) |
 
 ---
 
