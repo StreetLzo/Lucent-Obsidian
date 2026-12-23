@@ -64,6 +64,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 
 The build goes to `C:\BuildCache\lucent-optimized` (see `.cargo/config.toml`).
 
+For performance analysis, applied optimizations, and the zero-visual-loss roadmap of this fork, see [docs/PERFORMANCE_ROADMAP.md](docs/PERFORMANCE_ROADMAP.md).
+
 ## Antivirus transparency
 
 An unsigned installer is sometimes flagged by one or two antivirus heuristics. These are the sensitive system APIs the app uses, and why:
