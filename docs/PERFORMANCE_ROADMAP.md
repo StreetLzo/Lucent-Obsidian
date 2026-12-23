@@ -141,20 +141,27 @@ xychart-beta
    - `160ead4`: `genie_gpu::install_async` (tira `90.8–127.9 ms` do 2º device DX12 + `genie.wgsl` do caminho crítico), `GlassShared` cacheado no `Gpu`, `text_cache` preguiçoso e `prewarm_fonts()`.
    - `de7c4da`: cache verificado de `ui::draws()` (`gpu_draw_ok.txt`, chaveado por GPU + versão do driver), compilação FXC paralela via `std::thread::scope` (`ui.wgsl`, `fs_composite`, `glyphon::Cache::prewarm`), early-out exato para `Body::Pure` em `glass.wgsl` + compilação preguiçosa/paralela dos passes de blur, skip de `request_adapter(LowPower)` redundante e adiamento de `prepare_switcher()` em `3 s`.
 
-### 5.2. Raio-X Real em `perf.log` (RTX 3050 6 GB)
+### 5.2. Raio-X Real em `perf.log` e `exit.log` (RTX 3050 6 GB)
 
 | Build / Condição | `enum` (ms) | `dev` (ms) | `shaders` (ms) | `draws` (ms) | `gpu_init` (ms) | `renderer_init` (ms) | `genie_init` *(async)* | `process_to_first_frame_ms` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fase 1 (`160ead4`, desktop quente) | *(não detalhado)* | *(—)* | *(—)* | *(—)* | `450.9` | `392.8` | `90.8 ms` | **`969–981 ms`** |
-| Fase 2 (`de7c4da`, **sem cache**, Valorant aberto*) | `456.9` | `73.8` | `594.8` | `8.1` | `1191.4` | **`15.8`** | `126.3 ms` | *(jogo em fullscreen)* |
-| Fase 2 (`de7c4da`, **com cache**, Valorant aberto*) | **`361.3`** | `83.4` | **`427.2`** | **`0.0`** | `873.6` | **`17.1`** | `127.9 ms` | *(jogo em fullscreen)* |
+| Baseline antes das mudanças (quente / frio) | *(—)* | *(—)* | *(—)* | *(—)* | *(—)* | *(—)* | *(síncrono)* | `869–926 ms` / `2938–3216 ms` |
+| Fase 1 (`160ead4`, desktop quente) | *(não detalhado)* | *(—)* | *(—)* | *(—)* | `450.9` | `392.8` | `90.8 ms` | `969–981 ms` |
+| Fase 2 (`de7c4da`, sem cache, Valorant aberto*) | `456.9` | `73.8` | `594.8` | `8.1` | `1191.4` | `15.8` | `126.3 ms` | *(jogo em fullscreen)* |
+| Fase 2 (`de7c4da`, com cache, Valorant aberto*) | `361.3` | `83.4` | `427.2` | `0.0` | `873.6` | `17.1` | `127.9 ms` | *(jogo em fullscreen)* |
+| **Fase 2 (`de7c4da`, desktop limpo, sem cache)** | **`281.4`** | **`48.8`** | **`354.2`** | **`3.4`** | **`689.4`** | **`11.0`** | **`74.3 ms`** | **`796 ms`** |
+| **Fase 2 (`de7c4da`, desktop limpo, 3 runs sem perf)** | *(—)* | *(—)* | *(—)* | *(—)* | *(—)* | *(—)* | *(—)* | **`756 / 750 / 736 ms`** |
 
-*\*Transparência: durante a medição da Fase 2, `VALORANT-Win64-Shipping.exe` estava em fullscreen (`game mode on, quiet`, mantendo a dock corretamente escondida e `WS = 1.2 MB`). Por isso o benchmark `mouse_event` → reveal da borda **não foi validado fora do jogo** ainda — e a contenção de CPU/GPU do jogo também inflou `enum` e `shaders`.*
+- **`Alt+Tab` switcher (criado 3 s depois do arranque):** `renderer_new = 2.6 ms` total (`cfg=2.3ms glass=0.1ms ui=0.1ms text=0.1ms`).
+- **Auto-hide reveal (desktop limpo, 3,5 s parado → borda inferior):** `edge_sensor raw_input=true ok=true` confirmado; 3 tentativas medidas: `17 ms` (`34 ms` até 1º frame), `77 ms` (`94 ms` até 1º frame), `110 ms` (`127 ms` até 1º frame) — variação de `mouse_event` sintético vs `AUTO_HIDE_IDLE_POLL = 100 ms`.
+- **1º frame renderizado:** `6.2 ms` (`5.6–14.5 ms` durante animações).
+
+*\*Transparência: durante a primeira rodada da Fase 2, `VALORANT-Win64-Shipping.exe` estava em fullscreen (`game mode on, quiet`, mantendo a dock corretamente escondida e `WS = 1.2 MB`). As medições limpas foram coletadas logo após fechar o jogo.*
 
 ### 5.3. Descoberta Real para Próximo Corte (Fase 3)
 
-A medição granular mostrou exatamente onde está **`88,5%`** do tempo de abertura do processo (`788,5 ms` de `890,7 ms`):
-- **`enum = 361–457 ms` (41%):** `instance.enumerate_adapters(DX12)` + `request_adapter(force_fallback_adapter: true)` sondam **todos** os adaptadores do PC (RTX 3050 + **Parsec Virtual Display Adapter** + WARP) toda vez que o app abre. Um cache/fast-path direto por LUID/vendor:device da GPU primária pode cortar quase todo esse bloco.
-- **`shaders = 427–595 ms` (48%):** o FXC (`D3DCompile`) ainda recompila `glass.wgsl` (`fs_composite`), `ui.wgsl` e `glyphon/shader.wgsl` do zero em toda inicialização (e `fs_composite` é grande mesmo com o early-out `Body::Pure`). Criar um pipeline sólido dedicado (`ui`-only, ou shader minimalista de cápsula) ou cache de bytecode HLSL/FXC em disco atacaria esse bloco direto.
-- **`ui::draws()`** custou apenas **`8.1 ms`** sem cache (`0.0 ms` com cache), e **`renderer_new`** despencou de **`392.8 ms` → `15.8–17.1 ms`**.
-- Nota de ambiente: `DWMBlurGlass` (`PID 8560`) também estava rodando em paralelo no PC do usuário, o que aciona a limpeza periódica de blur de terceiros em `overlay.rs`.
+No desktop limpo, **`86%`** do tempo de abertura do processo (`635,6 ms` de `736 ms`) está em **apenas 2 lugares**:
+- **`enum = 281.4 ms` (38%):** `instance.enumerate_adapters(DX12)` + `request_adapter(force_fallback_adapter: true)` sondam **todos** os adaptadores do PC (RTX 3050 + **Parsec Virtual Display Adapter** + WARP) toda vez que o app abre. Um fast-path direto na GPU primária cacheada pode cortar quase todo esse bloco.
+- **`shaders = 354.2 ms` (48%):** o FXC (`D3DCompile`) ainda recompila `glass.wgsl` (`fs_composite`), `ui.wgsl` e `glyphon/shader.wgsl` do zero em toda inicialização (e `fs_composite` é grande mesmo com o early-out `Body::Pure`). Um shader sólido leve dedicado para temas `Body::Pure` ou cache de bytecode FXC em disco atacaria esse bloco direto.
+- **`ui::draws()`** custou apenas **`3.4 ms`** sem cache (`0.0 ms` com cache), e **`renderer_new`** despencou de **`392.8 ms` → `11.0 ms`**.
+- **Fatores do ambiente do PC (não são falta de CPU/RAM/GPU):** `SanDisk SSD PLUS 480 GB` (SATA DRAM-less) com `C:` em **90,4% cheio** (`21,3 GB` livres de `222 GB`), lista pesada de startup (`OneDrive`, `Spotify`, `Steam`, `Discord`, `GoogleDriveFS` em 3 chaves, `komorebi`, `Rainmeter`, `WO Mic Client`, `Riot Vanguard`, `RadminVPN`, `MiniTool`, `Java Update`), `Parsec Virtual Display Adapter` e `DWMBlurGlass`.
