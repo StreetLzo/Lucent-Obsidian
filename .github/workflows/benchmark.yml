@@ -1,0 +1,77 @@
+name: benchmark
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { cache-directories: C:/BuildCache/lucent-optimized, cache-on-failure: true }
+
+      - name: DX12 shader & CPU microbenchmarks
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force bench-out | Out-Null
+          cargo run --release --example bench_perf -p lucent-render -- --json bench-out/dx12-bench.json
+          if ($LASTEXITCODE -ne 0) { throw "bench_perf failed" }
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $exe = Join-Path $meta.target_directory "release\examples\bench_perf.exe"
+          if (Test-Path $exe) { Copy-Item $exe bench-out\bench_perf.exe -Force }
+
+      - name: NSIS
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+
+      - name: Build fork installer
+        shell: powershell
+        run: |
+          Remove-Item -Recurse -Force C:/BuildCache/lucent-optimized/dist/bundle -ErrorAction Ignore
+          ./scripts/build-release.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
+
+      - name: 3-way real runtime benchmark (2.1.6 vs Upstream 3.0.27 vs Fork)
+        shell: powershell
+        run: |
+          ./scripts/bench-runtime.ps1 -SetupDir C:/BuildCache/lucent-optimized/dist/bundle/nsis -OutDir bench-out
+
+      - name: Summary
+        shell: powershell
+        if: always()
+        run: |
+          $lines = @("## Lucent Obsidian Benchmark Results", "")
+          if (Test-Path bench-out/dx12-bench.json) {
+            $d = Get-Content bench-out/dx12-bench.json -Raw | ConvertFrom-Json
+            $lines += "### DX12 Shaders ($($d.adapter) / $($d.compiler))"
+            $lines += "| Pass | Size | Baseline avg (ms) | Optimized avg (ms) | Gain | Max diff | PSNR |"
+            $lines += "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+            foreach ($g in $d.gauss) {
+              $lines += "| fs_gauss H+V | $($g.width)x$($g.height) | $($g.baseline_avg_ms) | $($g.optimized_avg_ms) | $($g.speedup_pct)% | $($g.max_channel_diff)/255 | $($g.psnr_db) dB |"
+            }
+            foreach ($c in $d.composite) {
+              $lines += "| fs_composite | $($c.width)x$($c.height) | $($c.baseline_avg_ms) | $($c.optimized_avg_ms) | $($c.speedup_pct)% | $($c.max_channel_diff)/255 | $($c.psnr_db) dB |"
+            }
+            $lines += ""
+            $lines += "CPU sdRoundedBox (1600x90): $($d.cpu.baseline_us) us -> $($d.cpu.optimized_us) us ($($d.cpu.speedup_pct)%)"
+            $lines += ""
+          }
+          if (Test-Path bench-out/runtime-bench.json) {
+            $r = Get-Content bench-out/runtime-bench.json -Raw | ConvertFrom-Json
+            $lines += "### 3-Way Runtime ($($r.screen), $($r.cpu_cores) cores)"
+            $lines += "| Build | Exe (KB) | Setup (KB) | Procs | Idle WS Init (MB) | Idle WS Post-Trim (MB) | Private (MB) | Game WS (MB) | Idle CPU (ms/min) | Game CPU (ms/min) | Idle Ctx/min | Game Ctx/min |"
+            $lines += "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            foreach ($s in $r.suites) {
+              $lines += "| $($s.label) | $($s.exe_kb) | $($s.setup_kb) | $($s.proc_count) | $($s.idle_ws_initial_mb) | $($s.idle_ws_post_trim_mb) | $($s.idle_private_mb) | $($s.game_ws_mb) | $($s.idle_cpu_ms_per_min) | $($s.game_cpu_ms_per_min) | $($s.idle_ctx_switches_per_min) | $($s.game_ctx_switches_per_min) |"
+            }
+          }
+          ($lines -join "`n") | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: bench-out/*
+          if-no-files-found: warn
