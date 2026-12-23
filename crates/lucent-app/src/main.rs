@@ -1247,7 +1247,7 @@ impl Bar {
         // A genie owns the graphics device while a window pours into (or out of) the bar. Its own redraws are held
         // back meanwhile: measured on the RTX 5070, the bar's 16-49 ms frames cost the genie eight of its
         // forty-five frames (33-67 ms gaps), and holding them put every frame back on 16.7 ms.
-        let genie = lucent_core::win32::genie::holds_dock();
+        let genie = lucent_core::win32::genie::holds_dock() && !genie_gpu::is_dedicated();
         let changed = self.dirty || self.last_scene.as_ref() != Some(&scene);
         if changed && !genie {
             self.dirty = false;
@@ -3213,7 +3213,7 @@ impl App {
                 let gx = inset.min((w as i32 - inset).max(1));
                 let gy = if top.unwrap_or(false) { inset } else { (h as i32 - inset).max(1) };
                 p.carry = Some((gx, gy));
-                p.panel.shift((cx - gx, cy - gy));
+                p.panel.shift((cx - gx, cy - gy), true);
             }
         }
         if let Some(bar) = self.bars.get_mut(i) {
@@ -5316,15 +5316,22 @@ impl ApplicationHandler<UserEvent> for App {
         if self.pinned.iter().any(|p| p.carry.is_some()) {
             if let Some((cx, cy)) = overlay::cursor() {
                 let held = left_held();
+                let mut moved_any = false;
                 for p in &mut self.pinned {
                     if let Some((gx, gy)) = p.carry {
-                        p.panel.shift((cx - gx, cy - gy));
+                        let target = (cx - gx, cy - gy);
+                        if p.panel.pos != target {
+                            p.panel.shift(target, true);
+                            moved_any = true;
+                        }
                     }
                     if !held && p.carry.take().is_some() {
+                        p.panel.sync_capture();
+                        p.panel.redraw();
                         p.save_at = Some(now);
                     }
                 }
-                if held {
+                if held && moved_any {
                     self.update_lures();
                 }
             }
