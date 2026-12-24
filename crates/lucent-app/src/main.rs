@@ -2315,14 +2315,7 @@ impl App {
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
             // Over a fullscreen game the bar stays behind it: the press opens Windows' Start, a real switch away.
-            // Temporary A/B switch: set LUCENT_WIN_BORDERLESS_PEEK=1 to open Lucent's menu over borderless games.
-            let borderless_peek = std::env::var_os("LUCENT_WIN_BORDERLESS_PEEK").is_some();
-            let delegate_native = if borderless_peek {
-                lucent_core::win32::dock::exclusive_fullscreen()
-            } else {
-                watch::fullscreen_in_front(bar.monitor_rect)
-            };
-            if bar.full && delegate_native {
+            if bar.full && watch::fullscreen_in_front(bar.monitor_rect) {
                 win_key::open_native_start();
                 return;
             }
