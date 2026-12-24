@@ -126,6 +126,8 @@ pub struct ForegroundInfo {
     pub game: bool,
     /// A live wallpaper (Wallpaper Engine, Lively): it covers the screen but is the desktop, never a fullscreen app.
     pub wallpaper: bool,
+    /// Windows' own Start menu or Search host (`StartMenuExperienceHost`, `SearchHost`, `SearchApp`).
+    pub native_start: bool,
 }
 
 /// Pure decision: hide the dock **only** while the *current* foreground window is a fullscreen
@@ -180,6 +182,7 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
+        let (game, wallpaper, native_start) = kind_pid(pid);
         Some(ForegroundInfo {
             class: class_name(hwnd),
             own_process: pid == GetCurrentProcessId(),
@@ -188,8 +191,9 @@ pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
             has_thick_frame: style & WS_THICKFRAME.0 != 0,
             rect,
             monitor: monitor_rect_of(hwnd)?,
-            game: kind_pid(pid).0,
-            wallpaper: kind_pid(pid).1,
+            game,
+            wallpaper,
+            native_start,
         })
     }
 }
@@ -235,16 +239,17 @@ pub fn is_wallpaper_path(path: &str) -> bool {
         || p.contains("\\lively wallpaper\\")
 }
 
-/// (`is_game_path`, `is_wallpaper_path`) for a process, remembered per pid (the foreground poll runs every 150 ms).
-fn kind_pid(pid: u32) -> (bool, bool) {
+/// (`is_game_path`, `is_wallpaper_path`, `is_start_host`) for a process, remembered per pid (the foreground poll runs every 150 ms).
+fn kind_pid(pid: u32) -> (bool, bool, bool) {
     use std::sync::Mutex;
-    static LAST: Mutex<(u32, (bool, bool))> = Mutex::new((0, (false, false)));
+    static LAST: Mutex<(u32, (bool, bool, bool))> = Mutex::new((0, (false, false, false)));
     if let Ok(l) = LAST.lock() {
         if l.0 == pid && pid != 0 {
             return l.1;
         }
     }
-    let kind = super::apps_enum::process_image_path(pid).map_or((false, false), |p| (is_game_path(&p), is_wallpaper_path(&p)));
+    let kind = super::apps_enum::process_image_path(pid)
+        .map_or((false, false, false), |p| (is_game_path(&p), is_wallpaper_path(&p), super::win_key::is_start_host(&p)));
     if let Ok(mut l) = LAST.lock() {
         *l = (pid, kind);
     }
@@ -619,7 +624,7 @@ mod fullscreen_tests {
 
     fn win(rect: RECT, zoomed: bool, caption: bool, frame: bool) -> ForegroundInfo {
         let monitor = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false }
+        ForegroundInfo { class: "App".into(), own_process: false, zoomed, has_caption: caption, has_thick_frame: frame, rect, monitor, game: false, wallpaper: false, native_start: false }
     }
 
     #[test]

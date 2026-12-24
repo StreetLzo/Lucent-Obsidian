@@ -2328,6 +2328,7 @@ impl App {
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
             bar.show();
+            win_key::take_foreground(bar.hwnd);
             bar.sync_hit(0, &self.watch);
             // Else it still believes the bar slid away, and never hides it again.
             self.watch.update(0, |d| d.revealed = true);
