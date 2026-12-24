@@ -163,6 +163,31 @@ pub fn should_hide_for(fg: Option<&ForegroundInfo>, dock_monitor: RECT, d3d_full
     !fg.has_caption || d3d_fullscreen || fg.rect == fg.monitor
 }
 
+/// Whether an already-fullscreen window still covers `dock_monitor` when defocused.
+/// Some borderless fullscreen games (e.g. Valorant / Unreal) shrink by 1 px on deactivation
+/// so DWM leaves flip-model fullscreen without minimizing the window (#269).
+pub fn still_covers_monitor(fg: Option<&ForegroundInfo>, dock_monitor: RECT) -> bool {
+    let Some(fg) = fg else { return false };
+    if fg.own_process || fg.wallpaper || SHELL_CLASSES.contains(&fg.class.as_str()) || fg.monitor != dock_monitor {
+        return false;
+    }
+    const SLACK: i32 = 2;
+    let covers = fg.rect.left <= fg.monitor.left + SLACK
+        && fg.rect.top <= fg.monitor.top + SLACK
+        && fg.rect.right >= fg.monitor.right - SLACK
+        && fg.rect.bottom >= fg.monitor.bottom - SLACK;
+    if !covers {
+        return false;
+    }
+    if fg.game {
+        return true;
+    }
+    if fg.zoomed {
+        return !fg.has_caption && !fg.has_thick_frame;
+    }
+    true
+}
+
 /// Inspect a window for `should_hide_for`. `None` when it is gone or has no monitor.
 pub fn foreground_info(hwnd: HWND) -> Option<ForegroundInfo> {
     if hwnd.is_invalid() {
@@ -651,5 +676,20 @@ mod fullscreen_tests {
         // Per-monitor isolation: fullscreen on monitor 1 never hides monitor 2.
         let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
         assert!(!should_hide_for(Some(&win(m, false, false, false)), m2, true));
+    }
+
+    #[test]
+    fn a_defocused_fullscreen_game_shrunk_by_one_pixel_still_covers() {
+        let m = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        let shrunk = RECT { left: 0, top: 0, right: 1600, bottom: 899 };
+        let mut g = ForegroundInfo { class: "VALORANTUnrealWindow".into(), monitor: m, game: true, ..win(shrunk, false, false, false) };
+        assert!(!should_hide_for(Some(&g), m, true));
+        assert!(still_covers_monitor(Some(&g), m));
+        // A normal windowed game does not count as covering.
+        g.rect = RECT { left: 200, top: 150, right: 1280, bottom: 720 };
+        assert!(!still_covers_monitor(Some(&g), m));
+        // A normal maximized desktop app does not count as covering.
+        let max_app = ForegroundInfo { monitor: m, ..win(m, true, true, true) };
+        assert!(!still_covers_monitor(Some(&max_app), m));
     }
 }

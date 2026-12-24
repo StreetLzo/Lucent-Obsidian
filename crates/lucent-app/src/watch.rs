@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lucent_core::win32::dock::{
     AUTO_HIDE_IDLE_POLL, AUTO_HIDE_MARGIN, AUTO_HIDE_POLL, AutoHide, AutoHideEffect, AutoHideSample, DockEdge, EdgeDwell, FULLSCREEN_DWELL, ForegroundInfo, FullscreenHold, MAXIMIZED_DWELL, SHELL_CLASSES, StaleHold, at_reveal_edge,
-    d3d_fullscreen, foreground_info, in_edge_gap, near_any, near_edge, should_hide_for,
+    d3d_fullscreen, foreground_info, in_edge_gap, near_any, near_edge, should_hide_for, still_covers_monitor,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -564,7 +564,7 @@ fn elsewhere(fg: Option<&ForegroundInfo>, monitor: RECT) -> bool {
 /// Window `hwnd` still covers `monitor`.
 fn still_covers(hwnd: isize, monitor: RECT) -> bool {
     let h = windows::Win32::Foundation::HWND(hwnd as *mut _);
-    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && should_hide_for(foreground_info(h).as_ref(), monitor, true)
+    (unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }) && still_covers_monitor(foreground_info(h).as_ref(), monitor)
 }
 
 fn run<E: From<Event> + std::fmt::Debug>(state: Arc<Mutex<State>>, poke: Receiver<()>, poke_tx: Sender<()>, proxy: EventLoopProxy<E>) {
