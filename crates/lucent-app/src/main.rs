@@ -798,6 +798,8 @@ struct Bar {
     auto_hidden: bool,
     /// Shown over a fullscreen app for the Lucent menu (Windows key); hidden again once nothing holds it.
     peek: bool,
+    /// True while a peeked dock over a fullscreen app is sliding back out before `hide()`.
+    peek_hiding: bool,
     /// Live DWM thumbnails registered for its preview card.
     thumbs: Vec<(i64, [f32; 4])>,
     /// A hover delay ends then: draw again.
@@ -956,6 +958,8 @@ impl Bar {
             self.sync_capture();
             self.shown = true;
             self.dirty = true;
+            // Start reveal animations with a fresh dt instead of the time spent hidden.
+            self.last_frame = None;
         }
         if self.main() && self.live() {
             graphics::set_paused(false);
@@ -965,6 +969,9 @@ impl Bar {
 
     fn hide(&mut self) {
         self.shown = false;
+        self.last_frame = None;
+        self.peek = false;
+        self.peek_hiding = false;
         // Its timers still end on time (`App::unseen`).
         self.wake_at = Some(Instant::now());
         overlay::hide(self.hwnd);
@@ -1198,7 +1205,7 @@ impl Bar {
         }
         // Adaptive luminance, eased like the WebGL version (the first frame jumps straight to it).
         self.lum = if self.lum < 0.0 { self.lum_target } else { self.lum + (self.lum_target - self.lum) * (1.0 - (-dt / LUM_TAU).exp()) };
-        let moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004 || (ink_goal - self.ink).abs() > 0.002 || (captured && shown < 1.0);
+        let mut moving = frame.moving || (self.lum_target - self.lum).abs() > 0.004 || (ink_goal - self.ink).abs() > 0.002 || (captured && shown < 1.0);
 
         self.card_area = frame.cards.iter().map(|c| Self::rect_of(self.to_screen(c.0))).fold(self.card_area.filter(|_| !frame.cards.is_empty()), |area, r| {
             let a = area.unwrap_or(r);
@@ -1312,12 +1319,33 @@ impl Bar {
             self.layout(self.base);
         }
         self.sync_hit(index, watch);
-        if self.peek && !self.dock.holds() {
-            // The menu opened over a fullscreen app closed: back behind it.
-            self.peek = false;
-            if self.full {
-                self.hide();
-                return true;
+        if self.peek {
+            if self.dock.holds() {
+                if self.peek_hiding {
+                    self.peek_hiding = false;
+                    self.dock.set_hidden(false);
+                    moving = true;
+                }
+            } else if motion::reduced() {
+                self.peek = false;
+                self.peek_hiding = false;
+                if self.full {
+                    self.hide();
+                    return true;
+                }
+            } else if !self.peek_hiding {
+                self.peek_hiding = true;
+                self.dock.set_hidden(true);
+                moving = true;
+            } else if self.dock.is_slid_out() {
+                self.peek = false;
+                self.peek_hiding = false;
+                if self.full {
+                    self.hide();
+                    return true;
+                }
+            } else {
+                moving = true;
             }
         }
         self.sync_thumbs();
@@ -2074,6 +2102,7 @@ impl App {
             full: self.settings.hide_on_fullscreen && watch::fullscreen_in_front(full),
             auto_hidden: false,
             peek: false,
+            peek_hiding: false,
             thumbs: Vec::new(),
             wake_at: None,
             frame_held: false,
@@ -2326,8 +2355,12 @@ impl App {
             // fullscreen app shows over it until the menu closes (`peek`).
             bar.auto_hidden = false;
             bar.shared.auto_hidden.store(false, Ordering::Relaxed);
+            if !bar.shown && bar.full {
+                bar.dock.snap_hidden();
+            }
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
+            bar.peek_hiding = false;
             bar.show();
             win_key::take_foreground(bar.hwnd);
             bar.sync_hit(0, &self.watch);
@@ -2373,8 +2406,12 @@ impl App {
             bar.dock.toggle_search();
             bar.auto_hidden = false;
             bar.shared.auto_hidden.store(false, Ordering::Relaxed);
+            if !bar.shown && bar.full {
+                bar.dock.snap_hidden();
+            }
             bar.dock.set_hidden(false);
             bar.peek = bar.full;
+            bar.peek_hiding = false;
             bar.show();
             bar.sync_hit(idx, &self.watch);
             self.watch.update(idx, |d| d.revealed = true);
