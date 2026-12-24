@@ -2314,8 +2314,9 @@ impl App {
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.win_target_open()).collect();
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
-            // Over a fullscreen game the bar stays behind it: the press opens Windows' Start, a real switch away.
-            if bar.full && watch::fullscreen_in_front(bar.monitor_rect) {
+            // Over an exclusive fullscreen game putting the dock in front minimizes it, so delegate to Windows' Start.
+            // Over borderless fullscreen (QUNS_BUSY, e.g. Valorant), Lucent's own menu can peek over it cleanly (#269).
+            if bar.full && watch::fullscreen_in_front(bar.monitor_rect) && lucent_core::win32::dock::exclusive_fullscreen() {
                 win_key::open_native_start();
                 return;
             }
