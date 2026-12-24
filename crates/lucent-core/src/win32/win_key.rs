@@ -316,6 +316,8 @@ static NUMBER_HANDLER: std::sync::OnceLock<NumberHandler> = std::sync::OnceLock:
 /// Dock process: lone Win presses handed to the handler (each carries its number), and the last one answered.
 static PRESSES: AtomicU64 = AtomicU64::new(0);
 static ANSWERED: AtomicU64 = AtomicU64::new(0);
+/// Set when `open_search()` timed out and handed Start back to Windows so the UI loop can revive the helper once responsive.
+static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 /// A dock page that has not answered a press after this long is gone (renderer crashed or hung).
 const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 const VK_CONTROL: u16 = 0x11;
@@ -355,6 +357,7 @@ pub fn set_enabled(dock: Option<HWND>, win: bool, numbers: bool, alt_tab: bool, 
     let dock = dock.filter(|_| keys != 0);
     let keys = keys | if admin { KEYS_ADMIN } else { 0 };
     if let Some(d) = dock {
+        TIMED_OUT.store(false, Ordering::SeqCst);
         if DOCK.load(Ordering::SeqCst) != d.0 as isize || KEYS.load(Ordering::SeqCst) != keys {
             start_or_stop(None);
         }
@@ -877,6 +880,7 @@ fn open_search() {
         // Nothing on screen takes the key (with the taskbar hidden, the PC had no Start at all): Windows gets it back
         // until the dock asks for it again, and Start opens for this press (Ctrl+Esc, injected, so no hook holds it).
         super::exit_log("the dock did not answer the Windows key: Start handed back to Windows");
+        TIMED_OUT.store(true, Ordering::SeqCst);
         start_or_stop(None);
         send(&[(VK_CONTROL, 0, false, false), (VK_ESCAPE, 0, false, false), (VK_ESCAPE, 0, true, false), (VK_CONTROL, 0, true, false)]);
     }
@@ -891,6 +895,11 @@ pub fn diagnostics() -> serde_json::Value {
 /// The dock handled press `press` (Tauri: `winkey_ack`).
 pub fn answered(press: u64) {
     ANSWERED.fetch_max(press, Ordering::SeqCst);
+}
+
+/// True once after `open_search()` timed out and stopped the helper; clears the flag so the UI thread revives it once.
+pub fn take_timed_out() -> bool {
+    TIMED_OUT.swap(false, Ordering::SeqCst)
 }
 
 #[cfg(test)]
@@ -1107,5 +1116,14 @@ mod tests {
         assert_eq!(feed(&mut s, E, true, 0), ReplayWin);
         assert_eq!(feed(&mut s, VK_LWIN, true, LLKHF_INJECTED.0), Pass);
         assert_eq!(feed(&mut s, VK_LWIN, false, 0), Pass);
+    }
+
+    #[test]
+    fn take_timed_out_clears_after_read() {
+        TIMED_OUT.store(false, Ordering::SeqCst);
+        assert!(!take_timed_out());
+        TIMED_OUT.store(true, Ordering::SeqCst);
+        assert!(take_timed_out());
+        assert!(!take_timed_out());
     }
 }

@@ -2340,6 +2340,13 @@ impl App {
     /// Windows' own Start (Tauri parity: the second press used to close ours and open native Start).
     fn on_win_key(&mut self, press: u64) {
         win_key::answered(press);
+        // If `open_search()` already timed out and opened Windows' own Start, do not open Lucent's menu on top of it —
+        // just bring the helper back now that the UI loop is responsive again.
+        if win_key::take_timed_out() {
+            lucent_core::win32::exit_log("lucent-obsidian: Windows key helper recovered");
+            self.sync_keys();
+            return;
+        }
         let open: Vec<usize> = (0..self.bars.len()).filter(|&i| self.bars[i].dock.win_target_open()).collect();
         if open.is_empty() {
             let Some(bar) = self.bars.first_mut() else { return };
@@ -2828,6 +2835,10 @@ impl App {
                 }
             }
             watch::Event::Tick => {
+                if win_key::take_timed_out() {
+                    lucent_core::win32::exit_log("lucent-obsidian: Windows key helper recovered");
+                    self.sync_keys();
+                }
                 if self.login_sync.as_ref().is_some_and(|sync| sync.is_finished()) {
                     self.finish_login_sync(event_loop);
                 }
