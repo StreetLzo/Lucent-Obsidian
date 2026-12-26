@@ -429,9 +429,6 @@ pub fn target_exe(target: &str) -> Option<String> {
     }
     let target = target.to_string();
     with_com(move || {
-        if let Some((dir, exe)) = parse_profile_target(&target) {
-            return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\" --new-window")));
-        }
         if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
             known_folder_exe(aumid)
         } else if is_shortcut(&target) {
@@ -2062,7 +2059,7 @@ pub fn open_files_with(target: &str, files: Vec<String>) -> Result<(), String> {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         if let Some((dir, exe)) = parse_profile_target(&target) {
-            return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\" --new-window")));
+            return shell_open(exe, Some(&format!("--profile-directory=\"{dir}\" {}", quote_args(&files))));
         }
         if let Some(aumid) = target.strip_prefix(APPS_FOLDER_PREFIX) {
             if let Some(exe) = known_folder_exe(aumid) {
