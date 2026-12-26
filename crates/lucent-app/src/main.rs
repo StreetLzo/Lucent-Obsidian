@@ -1744,8 +1744,14 @@ impl App {
         }
         needs.sort();
         needs.dedup();
+        // Told on every pass, and before the poll loop below starts: until the app says so, weather counts as shown.
+        let weather = needs.contains(&Need::Weather);
+        api_poller::set_weather_shown(weather);
         if needs == self.demand {
             return;
+        }
+        if weather && !self.demand.contains(&Need::Weather) {
+            self.rt.spawn(api_poller::show_weather(self.host.clone()));
         }
         for &n in &needs {
             if self.started.insert(n) {
@@ -2724,12 +2730,21 @@ impl App {
                     }
                 }
             }
+            Command::Launch(t) | Command::LaunchDirect(t) | Command::NewWindow(t) | Command::RunAsAdmin(t) => self.launched(t),
             _ => {}
         }
         run(cmd, icon, self.wake.clone());
         // « Épingler au dock et au menu Démarrer »: the Start pin follows the dock pin.
         if let Some(next) = self.bars.get_mut(i).and_then(|b| b.dock.pending_cmd.take()) {
             self.command(i, Some(next), event_loop);
+        }
+    }
+
+    /// An app was opened from Lucent: its icon jumps on every bar until its window is there.
+    fn launched(&mut self, target: &str) {
+        for bar in &mut self.bars {
+            bar.dock.launched(target);
+            bar.redraw();
         }
     }
 
@@ -3038,9 +3053,8 @@ impl App {
     fn sync_watch(&self) {
         let docks = self.bars.iter().map(|b| watch::Dock { monitor: b.monitor_rect, window: b.window_rect, rects: Vec::new(), scale: b.scale, hold: false, revealed: false, hwnd: b.hwnd.0 as isize, edge: Some(DockEdge::parse(&b.dock.settings.position)), full: b.full, auto_hidden: b.auto_hidden || b.dock.slid_away() }).collect();
         let s = &self.settings;
-        // Kept on the other screens, the covered one's bar is still a rest at the edge away.
         let keep_others = s.keep_other_screens && s.dock_all_monitors;
-        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, fullscreen_reveal: keep_others, keep_others, adaptive_keep_stretched: s.adaptive_keep_stretched, adaptive_split_stretch: s.adaptive_split_stretch };
+        let rules = watch::Rules { auto_hide: s.auto_hide_dock, hide_on_fullscreen: s.hide_on_fullscreen, hide_on_maximized: s.hide_on_maximized, game_mode: s.game_mode, edge: DockEdge::parse(&s.position), desktop_only: s.desktop_only, keep_others, adaptive_keep_stretched: s.adaptive_keep_stretched, adaptive_split_stretch: s.adaptive_split_stretch };
         self.watch.set_docks(docks, rules);
     }
 
@@ -5224,6 +5238,12 @@ impl ApplicationHandler<UserEvent> for App {
                             continue;
                         }
                         a => {
+                            if let Act::Launch(t) | Act::RunAsAdmin(t) = &a {
+                                // « Games » opens Lucent's own page, no app.
+                                if t != widgets::act::GAMES_APP {
+                                    self.launched(t);
+                                }
+                            }
                             self.runner.send(a);
                             continue;
                         }
@@ -5853,7 +5873,7 @@ fn main() {
     let db = match Db::open() {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("lucent-obsidian: {e} (lucent.db)");
+            lucent_core::win32::exit_log(&format!("lucent-obsidian: stopped, {e} (lucent.db)"));
             std::process::exit(1);
         }
     };

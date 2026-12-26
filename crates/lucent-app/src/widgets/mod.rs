@@ -258,8 +258,10 @@ pub enum Need {
     Mixer,
     Media,
     Clipboard,
-    /// The HTTPS providers (weather, prayer, calendar, AI usage, socials…).
+    /// The HTTPS providers (prayer, calendar, AI usage, socials…).
     Providers,
+    /// Beside `Providers`: Open-Meteo is asked only while a weather widget is on screen.
+    Weather,
     Usb,
     Brightness,
     Mic,
@@ -326,7 +328,7 @@ pub fn opt<'a>(s: &'a Settings, instance: &str, key: &str) -> Option<&'a str> {
 
 /// Widgets with a « Paramètres du widget » panel (`DockWidget::options`).
 pub fn has_options(widget: &str) -> bool {
-    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock")
+    matches!(widget, "quick-toggles" | "cpu" | "ram" | "gpu" | "cpu-temp" | "storage" | "clock" | "ai-usage")
 }
 
 /// Width of the options panel.
@@ -926,7 +928,8 @@ impl Widgets {
 pub struct Frame<'p> {
     pub painter: &'p mut crate::ui::paint::Painter,
     pub acts: Vec<Act>,
-    pub lyric: Option<(f32, String)>,
+    /// The sung line outside the bar: where its middle goes, the line and the play position (ms).
+    pub lyric: Option<(f32, lucent_core::providers::lyrics::Line, i64)>,
     pub moving: bool,
     pub wake: Option<f32>,
 }
