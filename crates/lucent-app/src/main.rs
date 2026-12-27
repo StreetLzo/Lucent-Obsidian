@@ -768,6 +768,7 @@ struct Bar {
     shared: Arc<Shared>,
     window_rect: RECT,
     monitor_rect: RECT,
+    clip_region: Option<Option<[i32; 4]>>,
     scale: f64,
     /// Horizontal correction on a stretched screen (`stretch::over`).
     squeeze: f64,
@@ -910,6 +911,11 @@ impl Bar {
         let r = self.window_rect;
         let client = dock_client_rect(r, size);
         self.shared.set_window(client);
+        let clip = overlay::monitor_clip_rect(client, self.monitor_rect);
+        if self.clip_region != Some(clip) {
+            self.clip_region = Some(clip);
+            overlay::clip_to_monitor(self.hwnd, client, self.monitor_rect);
+        }
         let (w, h) = ((client.right - r.left) as u32, (client.bottom - r.top) as u32);
         self.renderer.resize(w, h, self.squeeze);
         self.dock.set_window(w as f32 / self.sx() as f32, h as f32 / self.scale as f32);
@@ -2084,6 +2090,7 @@ impl App {
             shared,
             window_rect: r,
             monitor_rect: full,
+            clip_region: None,
             scale: 1.0,
             squeeze: 1.0,
             cursor: (i32::MIN / 2, i32::MIN / 2),

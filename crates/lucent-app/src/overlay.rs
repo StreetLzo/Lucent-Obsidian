@@ -303,6 +303,43 @@ pub fn window_rect(work: RECT, scale: f64, height: f64, pad: f64, offset: f64, t
     RECT { left: work.left, top: bottom - h, right: work.right, bottom }
 }
 
+/// Window-local clip rect `[left, top, right, bottom]` keeping `window` inside `monitor` (`None` when it fits).
+/// Used so a dock's transparent `PAD` overhang never slides across the seam onto an adjacent monitor.
+pub fn monitor_clip_rect(window: RECT, monitor: RECT) -> Option<[i32; 4]> {
+    let w = window.right - window.left;
+    let h = window.bottom - window.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let l = (monitor.left - window.left).clamp(0, w);
+    let t = (monitor.top - window.top).clamp(0, h);
+    let r = (monitor.right - window.left).clamp(l, w);
+    let b = (monitor.bottom - window.top).clamp(t, h);
+    if l == 0 && t == 0 && r == w && b == h {
+        None
+    } else {
+        Some([l, t, r, b])
+    }
+}
+
+/// Clip a dock window to its own monitor using `SetWindowRgn` so DirectComposition never draws onto a neighbour.
+pub fn clip_to_monitor(hwnd: HWND, window: RECT, monitor: RECT) {
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn};
+    unsafe {
+        match monitor_clip_rect(window, monitor) {
+            Some([l, t, r, b]) => {
+                let rgn = CreateRectRgn(l, t, r, b);
+                if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                    let _ = DeleteObject(rgn.into());
+                }
+            }
+            None => {
+                let _ = SetWindowRgn(hwnd, None, false);
+            }
+        }
+    }
+}
+
 /// Selective click-through: off while the cursor is over the capsule (or an open menu), on everywhere else so the
 /// desktop and the windows behind the transparent part stay clickable. Writes only when the bit changes.
 pub fn set_click_through(hwnd: HWND, on: bool) {
@@ -627,6 +664,23 @@ mod tests {
         let r = window_rect(work, 1.0, 226.0, 23.0, 4000.0, false);
         assert_eq!(r.top, 0);
         assert!(overlay_ex_style(WS_EX_APPWINDOW.0 as isize) & WS_EX_APPWINDOW.0 as isize == 0);
+    }
+
+    #[test]
+    fn monitor_clip_rect_clips_only_overhang_past_monitor_edge() {
+        let top_mon = RECT { left: 117, top: -768, right: 1477, bottom: 0 };
+        let top_dock_win = RECT { left: 117, top: -133, right: 1477, bottom: 23 };
+        assert_eq!(monitor_clip_rect(top_dock_win, top_mon), Some([0, 0, 1360, 133]));
+
+        let bot_mon = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        let top_edge_win = RECT { left: 0, top: -23, right: 1600, bottom: 133 };
+        assert_eq!(monitor_clip_rect(top_edge_win, bot_mon), Some([0, 23, 1600, 156]));
+
+        let inside = RECT { left: 0, top: 744, right: 1600, bottom: 900 };
+        assert_eq!(monitor_clip_rect(inside, bot_mon), None);
+
+        let side_overhang = RECT { left: -23, top: 0, right: 180, bottom: 900 };
+        assert_eq!(monitor_clip_rect(side_overhang, bot_mon), Some([23, 0, 203, 900]));
     }
 }
 
