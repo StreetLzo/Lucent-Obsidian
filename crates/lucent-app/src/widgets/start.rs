@@ -814,7 +814,7 @@ impl StartMenu {
                 return 28.0;
             }
             #[derive(PartialEq)]
-            enum A { Start, Dock, Admin, Location, Uninstall }
+            enum A { Start, Dock, Admin, Location, Hide, Uninstall }
             let mut acts: Vec<(A, String)> = vec![(A::Start, i18n::ui(cx.lang, if pinned { "menu.unpinStart" } else { "menu.pinStart" }).to_string())];
             if !games {
                 acts.push((A::Dock, i18n::dock(cx.lang, Dock::Pin).to_string()));
@@ -826,6 +826,7 @@ impl StartMenu {
             if has_location(&app.target) {
                 acts.push((A::Location, i18n::ui(cx.lang, "apps.openLocation").to_string()));
             }
+            acts.push((A::Hide, i18n::ui(cx.lang, "apps.hide").to_string()));
             // « Jeux » is part of Lucent: nothing to uninstall. « Désinstaller », then « Oui, désinstaller X ».
             if !games {
                 let label = if self.uninstall_armed { i18n::ui_fill(cx.lang, "apps.uninstallConfirm", &[("name", &app.name)]) } else { i18n::ui(cx.lang, "apps.uninstall").to_string() };
@@ -876,6 +877,14 @@ impl StartMenu {
                     ui.act(Act::OpenPath(app.target.clone()));
                     self.pin_bar = None;
                     ui.close_flyout = true;
+                }
+                Some(A::Hide) => {
+                    ui.act(Act::HideApp(app.target.clone()));
+                    if !self.query.trim().is_empty() {
+                        ui.act(Act::Search(self.query.clone()));
+                    }
+                    self.pin_bar = None;
+                    self.uninstall_armed = false;
                 }
                 Some(A::Uninstall) if self.uninstall_armed => {
                     ui.act(Act::Uninstall(app.target.clone(), app.name.clone()));

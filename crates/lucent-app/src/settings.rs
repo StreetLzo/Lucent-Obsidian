@@ -348,6 +348,8 @@ enum Custom {
     AiAccounts,
     /// Settings › AI Chat: Ollama and its models.
     LocalAi,
+    /// Settings › General: apps hidden from the Start menu and search.
+    HiddenApps,
 }
 
 #[derive(Clone, Copy)]
@@ -1329,6 +1331,8 @@ fn build() -> Table {
     b.row(K("settings.adminKeys"), Some("settings.adminKeysHint"), toggle!(admin_keys)).show = |s| s.alt_tab || s.win_key_menu;
     b.row(K("settings.searchHotkey"), Some("settings.searchHotkeyHint"), toggle!(search_hotkey));
     b.row(K("settings.winKeyOpensSearch"), Some("settings.winKeyOpensSearchHint"), toggle!(win_key_opens_search));
+    b.sec(K("settings.hiddenApps"), Some("settings.hiddenAppsHint"));
+    b.row(Label::None, None, Ctl::Custom(Custom::HiddenApps));
 
     // ------------------------------------------------ Appearance
     b.tab = Tab::Appearance;
@@ -2663,6 +2667,13 @@ impl State {
                 let n = picker::search(&self.modules, None, c.lang, &[]).len();
                 FIELD_H + 10.0 + n.div_ceil(2) as f32 * 42.0
             }
+            Custom::HiddenApps => {
+                if s.hidden_apps.is_empty() {
+                    28.0
+                } else {
+                    (if s.hidden_apps.len() > 1 { 34.0 } else { 0.0 }) + s.hidden_apps.len() as f32 * 34.0
+                }
+            }
             Custom::Launcher => {
                 let n = c.data.get("games").as_array().map_or(0, Vec::len);
                 let found = self.apps_found(c).len() as f32;
@@ -3448,6 +3459,35 @@ impl State {
                     }
                 }
             }
+            Custom::HiddenApps => {
+                if s.hidden_apps.is_empty() {
+                    ui.label(tr(lang, "settings.hiddenAppsEmpty"), 12.5, 400, ui.at(r, 0.0, r[2]), r[2], r[1] + 14.0, Align::Start, t.muted);
+                } else {
+                    let mut y = r[1];
+                    if s.hidden_apps.len() > 1 {
+                        let all_lbl = tr(lang, "apps.unhideAll");
+                        let all_w = ui.measure(all_lbl, 12.0, 600) + 16.0;
+                        if ui.pill_button(ui.at(r, r[2] - all_w, all_w), y + 14.0, all_lbl, 12.0, false).1 {
+                            s.hidden_apps.clear();
+                            p.changed = true;
+                        }
+                        y += 34.0;
+                    }
+                    let indexed = lucent_core::win32::app_search::all();
+                    let show_lbl = tr(lang, "apps.unhide");
+                    let btn_w = ui.measure(show_lbl, 12.0, 600) + 16.0;
+                    for path in s.hidden_apps.clone() {
+                        let label = hidden_app_label(&path, &indexed);
+                        let lw = (r[2] - btn_w - 12.0).max(0.0);
+                        ui.label(&label, 12.5, 500, ui.at(r, 0.0, lw), lw, y + 17.0, Align::Start, t.text);
+                        if ui.pill_button(ui.at(r, r[2] - btn_w, btn_w), y + 17.0, show_lbl, 12.0, false).1 {
+                            s.unhide_app(&path);
+                            p.changed = true;
+                        }
+                        y += 34.0;
+                    }
+                }
+            }
             Custom::Update => self.update_block(ui, r, c, p),
             Custom::Launcher => self.launcher_block(ui, r, s, c, p),
             Custom::TraySize => self.tray_size_block(ui, r, s, p),
@@ -3631,6 +3671,18 @@ impl State {
             }
         }
     }
+}
+
+fn hidden_app_label(path: &str, indexed: &[lucent_core::win32::app_search::AppHit]) -> String {
+    if let Some(h) = indexed.iter().find(|h| h.path.eq_ignore_ascii_case(path)) {
+        return h.name.clone();
+    }
+    if path.contains(['\\', '/']) {
+        if let Some(stem) = std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+            return stem.to_string();
+        }
+    }
+    path.rsplit_once('!').map(|(_, tail)| tail).filter(|s| !s.is_empty()).unwrap_or(path).to_string()
 }
 
 #[cfg(test)]

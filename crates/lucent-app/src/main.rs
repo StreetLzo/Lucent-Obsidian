@@ -4026,6 +4026,9 @@ impl App {
         if new.disabled_modules != old.disabled_modules {
             self.layout = widgets::layout(self.host.db().kv_get("layout").as_deref(), &new.disabled_modules);
         }
+        if new.hidden_apps != old.hidden_apps {
+            self.runner.send(Act::AllApps);
+        }
 
         let body = if self.options.test_pill { Body::Pure } else { shared_body(&new, &self.screen_settings, dxgi_capture::live_supported()) };
         let gpu_changed = new.gpu_preference != old.gpu_preference;

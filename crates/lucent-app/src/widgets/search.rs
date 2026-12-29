@@ -441,6 +441,7 @@ impl Search {
             Dock,
             Admin,
             Location,
+            Hide,
             Uninstall,
         }
         let pinned = is_pinned(cx, &p.target);
@@ -450,6 +451,7 @@ impl Search {
         if super::start::has_location(&p.target) {
             acts.push((A::Location, cx.t("apps.openLocation").to_string()));
         }
+        acts.push((A::Hide, cx.t("apps.hide").to_string()));
         let label = if p.armed {
             cx.tf("apps.uninstallConfirm", &[("name", &p.name)])
         } else {
@@ -493,6 +495,13 @@ impl Search {
                 ui.act(Act::OpenPath(p.target.clone()));
                 self.picked = None;
                 ui.close_flyout = true;
+            }
+            Some(A::Hide) => {
+                ui.act(Act::HideApp(p.target.clone()));
+                if !self.query.trim().is_empty() {
+                    ui.act(Act::Search(self.query.clone()));
+                }
+                self.picked = None;
             }
             Some(A::Uninstall) if p.armed => {
                 ui.act(Act::Uninstall(p.target.clone(), p.name.clone()));

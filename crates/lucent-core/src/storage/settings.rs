@@ -459,6 +459,8 @@ pub struct Settings {
     pub start_footer: Vec<String>,
     /// Module Manager: widget modules switched off (their tiles leave the dock and the picker, layout kept).
     pub disabled_modules: Vec<String>,
+    /// Apps hidden from the Start menu and search results (paths / AUMIDs, matched case-insensitively).
+    pub hidden_apps: Vec<String>,
     /// "all" = every app window on the dock; "monitor" = only windows on the dock's monitor.
     pub apps_scope: String,
     /// Dock app icons in this order (app ids); apps not listed follow in their usual order.
@@ -649,6 +651,7 @@ impl Default for Settings {
             start_footer: START_FOOTER.map(String::from).to_vec(),
             // « Réseau » (live network speed) is off on a fresh install: the bar is not a speedometer.
             disabled_modules: vec!["network".into()],
+            hidden_apps: Vec::new(),
             apps_scope: "all".into(),
             app_order: Vec::new(),
             apps_max: 0,
@@ -724,6 +727,21 @@ impl Settings {
             let _ = settings.save(db);
         }
         Ok(Some(settings))
+    }
+
+    pub fn is_app_hidden(&self, path: &str) -> bool {
+        self.hidden_apps.iter().any(|h| h.eq_ignore_ascii_case(path))
+    }
+
+    pub fn hide_app(&mut self, path: &str) {
+        let path = path.trim();
+        if !path.is_empty() && !self.is_app_hidden(path) {
+            self.hidden_apps.push(path.to_string());
+        }
+    }
+
+    pub fn unhide_app(&mut self, path: &str) {
+        self.hidden_apps.retain(|h| !h.eq_ignore_ascii_case(path));
     }
 
     /// Parse a stored document, upgrading older revisions. Returns `(settings, changed)`.
@@ -1331,6 +1349,22 @@ mod tests {
         let (s, _) = Settings::parse(r#"{"schema":11,"disabledModules":["bluetooth"]}"#);
         assert_eq!(s.disabled_modules, vec!["bluetooth".to_string()]);
         assert_eq!(Settings::default().disabled_modules, vec!["network".to_string()]);
+    }
+
+    #[test]
+    fn hidden_apps_round_trip_and_deduplicate_case_insensitively() {
+        let (mut s, _) = Settings::parse(r#"{"schema":11}"#);
+        assert!(s.hidden_apps.is_empty());
+        s.hide_app(r"C:\Apps\Foo.lnk");
+        s.hide_app(r"c:\apps\foo.lnk");
+        s.hide_app("   ");
+        assert_eq!(s.hidden_apps, vec![r"C:\Apps\Foo.lnk".to_string()]);
+        assert!(s.is_app_hidden(r"C:\APPS\FOO.LNK"));
+        let json = serde_json::to_string(&s).unwrap();
+        let (loaded, _) = Settings::parse(&json);
+        assert_eq!(loaded.hidden_apps, vec![r"C:\Apps\Foo.lnk".to_string()]);
+        s.unhide_app(r"c:\apps\foo.lnk");
+        assert!(s.hidden_apps.is_empty());
     }
 
     #[test]

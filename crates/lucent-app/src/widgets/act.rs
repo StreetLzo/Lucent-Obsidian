@@ -206,6 +206,8 @@ pub enum Act {
     StartPinColor(String, String),
     /// Run an app's uninstaller (launch target, name); a Store app is removed.
     Uninstall(String, String),
+    /// Hide an app from the Start menu and search results (persisted in settings.hidden_apps).
+    HideApp(String),
     /// Profiles: an operation (main.rs), or a read into the data key `profiles` ({ active, names }).
     Profile(ProfileOp),
     LoadProfiles,
@@ -491,6 +493,8 @@ fn all_apps(host: &HostRef) -> Vec<app_search::AppHit> {
     let key = app_search::sort_key(&own.name);
     let at = all.partition_point(|a| app_search::sort_key(&a.name) < key);
     all.insert(at, own);
+    let s = host.settings();
+    all.retain(|a| !s.is_app_hidden(&a.path));
     all
 }
 
@@ -746,6 +750,8 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
                     files.retain(|f| seen.insert(f.path.clone()));
                     files.truncate(5);
                 }
+                let s = host.settings();
+                hits.retain(|h| !s.is_app_hidden(&h.path));
                 (value(&hits), value(&files))
             };
             emit("search", serde_json::json!({ "query": q, "hits": hits, "files": files, "paths": app_search::looks_like_path(&q) }));
@@ -996,6 +1002,11 @@ fn run(act: Act, host: &HostRef, rt: &tokio::runtime::Handle, poller: &Poller) {
             slow("apps", move || host.emit("apps:all", value(&all_apps(&host))))
         }
         Act::Uninstall(target, name) => uninstall(target, name),
+        Act::HideApp(target) => {
+            edit_settings(host, |s| s.hide_app(&target));
+            let host = host.clone();
+            slow("apps", move || host.emit("apps:all", value(&all_apps(&host))));
+        }
         Act::LoadProfiles => {
             let ps = lucent_core::storage::profiles::Profiles::load(host.db());
             emit("profiles", serde_json::json!({ "active": ps.active, "names": ps.names() }));
